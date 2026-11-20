@@ -155,8 +155,103 @@ const TILTED_POLYGON = [
 })();
 
 // ---------------------------------------------------------------------------
-// §10 稳定性：相同场景签名只同步位置，绝不重建节点
+// §? 旁白收紧且必须两侧对称
+//
+// 两条历史教训钉在这里：
+// 1. （2026-11-20 上午「旁白偏左的」）`.mt-bubble` 是 display:flex + align-items:center，
+//    交叉轴居中按 **margin box** 算：只给 marginLeft 负值时 margin box = 112.5%，
+//    内容盒被整体拉左 6.25% 框宽（headless Chrome 实测 400px 框偏左 23.85px ≈ 一个字）。
+//    → 两侧 margin 永远必须相等。
+// 2. （2026-11-20 晚「旁白就尽量收紧」）裕量 1.25 → 1.0：拟合宽度就是框宽本身，
+//    内容层 100%，两侧 margin 都是 0。放进 line 只为了让折行位置对齐原文
+//    （现场：3 行韩文旁白被排成 2 行）。
 // ---------------------------------------------------------------------------
+(function narrationSlackIsSymmetric() {
+  const cases = [
+    { name: "bg=none center", overrides: { bg_type: "none", alignment: "center" } },
+    { name: "bg=transparent center", overrides: { bg_type: "transparent", alignment: "center" } },
+    { name: "bg=solid center", overrides: { bg_type: "solid", alignment: "center" } },
+    { name: "bg=none left", overrides: { bg_type: "none", alignment: "left" } }
+  ];
+  cases.forEach(function (item) {
+    const page = freshPage();
+    apply(page, scene(page, [bubble(item.overrides)]));
+    const textNode = page.document.querySelector(".__mt_scene_root").querySelector(".mt-text-layer");
+    const content = textNode && textNode.querySelector(".mt-bubble-content");
+    if (!content) {
+      check("narration slack: content node exists for " + item.name, false);
+      return;
+    }
+    const width = parseFloat(content.style.width);
+    const marginLeft = parseFloat(content.style.marginLeft || "0");
+    const marginRight = parseFloat(content.style.marginRight || "0");
+    // 2026-11-20 晚：裕量收到 1.0 —— 所有情况都是 100% 宽、零 margin。
+    check("narration is tightened to the box width for " + item.name,
+      near(width, 100, 0.01),
+      { width: width, marginLeft: marginLeft, marginRight: marginRight });
+    // 无论将来裕量怎么调，两侧必须同值（居中不能偏）。
+    check("narration margins stay symmetric for " + item.name,
+      near(marginLeft, marginRight, 0.01),
+      { marginLeft: marginLeft, marginRight: marginRight });
+  });
+})();
+
+
+// ---------------------------------------------------------------------------
+// §? 旁白均分后的「单字成行」闸（2026-11-20 用户「需要」）
+//
+// 现场：一条 5 行旁白被硬凑成「等级高到让 / 我差点误 / 以为是巨型怪 / 物 / 的猎人啊。」——
+// 「物」独占一行。规则：任意一行字元数 < 2 就放弃强制行数，宁可行数不齐也不能单字成行。
+// ---------------------------------------------------------------------------
+(function narrationRebreakReadability() {
+  const Mt = freshPage().Mt;
+  check("narration rebreak accepts evenly split lines",
+    Mt._narrationLinesAreReadable("别说搏斗的痕迹，就\n连逃跑的痕迹都\n没有。") === true);
+  check("narration rebreak rejects a single-character line",
+    Mt._narrationLinesAreReadable("等级高到让\n我差点误\n以为是巨型怪\n物\n的猎人啊。") === false);
+  check("narration rebreak ignores whitespace-only lines as short",
+    Mt._narrationLinesAreReadable("别那么死\n \n板嘛。") === false);
+  check("narration rebreak allows two-character lines",
+    Mt._narrationLinesAreReadable("净化\n。啊") === true);
+})();
+
+// ---------------------------------------------------------------------------
+// §? 行距跟原文走（2026-11-20 用户「这个行距不是定值吧」）
+//
+// 以前行距是写死的 CSS 常量 1.48，整本书一个值。现在宿主逐气泡实测
+// 「原文行距 ÷ 原文单行字高」下发（line_spacing_ratio），渲染层当 line-height 用。
+// ---------------------------------------------------------------------------
+(function sourceLineSpacing() {
+  const page = freshPage();
+  const Mt = page.Mt;
+  check("line spacing uses the measured ratio as-is",
+    near(Mt._resolveSourceLineHeight(1.03), 1.03) &&
+    near(Mt._resolveSourceLineHeight(1.33), 1.33));
+  check("line spacing falls back to the calibrated default when unmeasured",
+    near(Mt._resolveSourceLineHeight(0), Mt._defaultLineHeight()) &&
+    near(Mt._resolveSourceLineHeight(undefined), Mt._defaultLineHeight()) &&
+    near(Mt._resolveSourceLineHeight(-1), Mt._defaultLineHeight()));
+  check("line spacing is clamped for absurd ratios",
+    Mt._resolveSourceLineHeight(0.2) >= 0.95 && Mt._resolveSourceLineHeight(9) <= 1.9);
+
+  // 下发到节点：走 CSS 自定义属性（探针要能复制到同一个值）
+  apply(page, scene(page, [bubble({ line_spacing_ratio: 1.12, bg_type: "none", translated_text: "一二三四五六七八九十" })]));
+  const root = page.document.querySelector(".__mt_scene_root");
+  const text = root.querySelector(".mt-text-layer");
+  check("bubble carries its own line height",
+    text && near(text.style.getPropertyValue("--mt-line-height"), 1.12),
+    text && text.style.getPropertyValue("--mt-line-height"));
+
+  // 没下发时也必须有一个值（不能是空串，否则 CSS 用 var 兜底值）
+  const page2 = freshPage();
+  apply(page2, scene(page2, [bubble({})]));
+  const root2 = page2.document.querySelector(".__mt_scene_root");
+  const text2 = root2 && root2.querySelector(".mt-text-layer");
+  check("bubble without a measured ratio still gets the default line height",
+    text2 && near(text2.style.getPropertyValue("--mt-line-height"), page2.Mt._defaultLineHeight()),
+    text2 && text2.style.getPropertyValue("--mt-line-height"));
+})();
+
 (function signatureIdempotence() {
   const page = freshPage();
   const payload = scene(page, [bubble({})]);
@@ -538,8 +633,10 @@ const TILTED_POLYGON = [
 (function fontSizeRules() {
   const page = freshPage();
   const withOriginal = page.Mt._resolveFontSizeRange(200, 70);
-  check("start size follows original text height",
-    near(withOriginal.startSize, 70, 0.01), withOriginal);
+  // 2026-11-20 修：起点必须是 **原字高 × 1.08**。原实现 min(70, 70×1.08) 恒为 70，
+  // 二分上界=起点 → 1.08 永远不生效（用户「字号还是小了」的直接原因）。
+  check("start size = original text height × 1.08",
+    near(withOriginal.startSize, 75.6, 0.01), withOriginal);
   check("max font is capped by original height × 1.08",
     near(withOriginal.maxFont, 75.6, 0.01), withOriginal);
   check("original-height path is not capped at 52px",
@@ -603,6 +700,78 @@ const TILTED_POLYGON = [
   check("floor expansion emits an MTFONT diagnostic",
     fontLines.length === 1 && /box=\d+x\d+ need=\d+x\d+ font=8/.test(fontLines[0]),
     fontLines[0]);
+})();
+
+// ---------------------------------------------------------------------------
+// §7.4 行数守卫（2026-11-20，issue② 真机复发修）：拟合以前只保证「装进框里」，
+// 框高富余时「多折一行 + 字号更大」会赢 → `정화.` 的译文「净化。」被折成「净 / 化。」。
+// 现在按 source_line_count 先拟合 strict 字号：能守住（≥ loose × 0.60）就守行数。
+// 内容层行数用 __mtStubContentScroll 注入（行数阈值 T：字号 > T 时算两行）。
+// ---------------------------------------------------------------------------
+(function lineCountGuard() {
+  function fitWithLines({ sourceLines, lineThreshold }) {
+    const page = freshPage();
+    const logs = [];
+    const originalLog = console.log;
+    console.log = (msg) => logs.push(String(msg));
+    let fontSize = 0;
+    try {
+      globalThis.__mtStubContentScroll = (inner) => {
+        const size = parseFloat(inner.parentElement && inner.parentElement.style.fontSize) || 0;
+        const lines = size > lineThreshold ? 2 : 1;
+        return lines * size * 1.18;
+      };
+      apply(page, scene(page, [bubble({
+        translated_text: "净化。",
+        source_line_count: sourceLines,
+        font_height_percent: 6
+      })]));
+      const root = page.document.querySelector(".__mt_scene_root");
+      const text = root.querySelector(".mt-text-layer");
+      fontSize = parseFloat(text.style.fontSize);
+    } finally {
+      globalThis.__mtStubContentScroll = null;
+      console.log = originalLog;
+    }
+    const fit = logs.filter((line) => line.startsWith("MTFIT linefit"))[0] || "";
+    const loose = Number(/ loose=([\d.]+)/.exec(fit)?.[1]);
+    const strict = Number(/ strict=([\d.]+)/.exec(fit)?.[1]);
+    const chosen = Number(/ chosen=([\d.]+)/.exec(fit)?.[1]);
+    return { fontSize, fit, loose, strict, chosen };
+  }
+
+  // 2026-11-20 晚口径：字号优先 —— 只有为守行数付出的字号代价 ≤10% 才让路。
+  check("keep-ratio decision mirrors BubbleLineLimit (0.90)", (() => {
+    const Mt = freshPage().Mt;
+    const ratio = Mt._lineKeepRatio();
+    return ratio === 0.9 &&
+      Mt._keepStrictLineCount(27.1, 30) === true &&
+      Mt._keepStrictLineCount(26.9, 30) === false &&
+      Mt._keepStrictLineCount(0, 30) === false;
+  })(), null);
+
+  {
+    // 守得住：字号 62 以下就放得下 → strict/loose ≈ 0.95 ≥ 0.90 → 守行数。
+    const a = fitWithLines({ sourceLines: 1, lineThreshold: 62 });
+    check("strict size wins when the shrink stays within 10% of the loose size",
+      a.loose > 0 && a.strict > 0 && a.chosen === a.strict && a.chosen === a.fontSize &&
+        a.strict / a.loose >= 0.9 - 0.03, a);
+    check("kept line count emits an MTFIT diagnostic with src lines", / src=1 looseLines=2/.test(a.fit), a.fit);
+  }
+
+  {
+    // 守不住：守行数要缩到 loose 的七折（> 10% 代价）→ 放开行数、字号优先，chosen = loose。
+    const b = fitWithLines({ sourceLines: 1, lineThreshold: 46 });
+    check("line guard loosens when keeping the line count would cost more than 10% font size",
+      b.loose > 0 && b.chosen === b.loose && b.chosen === b.fontSize && b.strict / b.loose < 0.9, b);
+  }
+
+  {
+    // 原文本来就是两行：拟合出的行数没超上限 → 行数守卫不触发，无 MTFIT 日志。
+    const c = fitWithLines({ sourceLines: 2, lineThreshold: 24 });
+    check("guard does not trigger when the fitted line count matches the source",
+      c.fontSize > 0 && c.fit === "", c);
+  }
 })();
 
 // ---------------------------------------------------------------------------
@@ -1701,12 +1870,13 @@ const TILTED_POLYGON = [
   const measure = (text) => Array.from(String(text || "")).length * 10;
   const tokenize = (text) => String(text || "").split("|").filter(Boolean)
     .map((word) => ({ text: word, sepAfter: "", wordLike: true }));
-  const breakRows = (units, widths, lines, maxWidth) =>
+  const breakRows = (units, widths, lines, maxWidth, ratios) =>
     Mt._breakBalancedLines(
       units.map((text) => ({ text, sepAfter: "", wordLike: true })),
       widths,
       lines,
-      maxWidth
+      maxWidth,
+      ratios
     );
 
   // 1) 单元（词）永不被劈开：每行都是连续单元的拼接。
@@ -1754,6 +1924,33 @@ const TILTED_POLYGON = [
   // 7) 贪心行数统计（重排必须保持行数不变）。
   check("countGreedyLines counts hard lines and wraps",
     Mt._countGreedyLines("一二三|四五六|七八九十", 50, measure, tokenize) === 3, null);
+
+  // 8) 原文行宽比例（2026-11-04）：末行目标宽度只有首行的 0.35 → 末行明显更短。
+  const chars = Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x4e00 + i));
+  const profiled = breakRows(chars, chars.map(() => 10), 2, 1000, [1, 0.35]);
+  check("profile break keeps the last line shorter than the first",
+    profiled && Array.from(profiled[1]).length <= 3, profiled);
+
+  // 9) 无比例：贪心 + 末行孤字修正（7 个字断 2 行 → 5/2，不出现 6/1）。
+  const seven = ["一", "二", "三", "四", "五", "六", "七"];
+  const greedyRows = breakRows(seven, seven.map(() => 10), 2, 60);
+  check("greedy break fixes a one-unit last line",
+    greedyRows && greedyRows.length === 2 && Array.from(greedyRows[1]).length === 2,
+    greedyRows);
+
+  // 10) 劣质比例守卫（2026-11-19）：OCR 在光晕字上多切出的窄条行框会让某行目标
+  // 宽度只装得下一两个字，DP 为贴目标把「连」挤成孤行（真机案例）。比例里混入
+  // 这类细条时整组放弃，退回贪心/等分，任何一行都不再是单字。
+  const guarded = breakRows(
+    Array.from({ length: 11 }, (_, i) => String.fromCharCode(0x4e00 + i)),
+    Array.from({ length: 11 }, () => 10),
+    3,
+    1000,
+    [1, 0.1, 0.9]
+  );
+  check("sliver line-width ratios are discarded, no one-character line",
+    guarded && guarded.length === 3 && guarded.every((row) => Array.from(row).length >= 2),
+    guarded);
 })();
 
 

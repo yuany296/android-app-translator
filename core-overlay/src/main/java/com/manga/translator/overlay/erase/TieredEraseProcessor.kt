@@ -9,6 +9,13 @@ import android.util.LruCache
 import android.util.Log
 import com.manga.translator.overlay.EraseStrategy
 import com.manga.translator.overlay.EraseStrategyPolicy
+import com.manga.translator.overlay.erase.model.AotInpaintConfig
+import com.manga.translator.overlay.erase.model.AotInpaintEngine
+import com.manga.translator.overlay.erase.model.AotInkMaskBuilder
+import com.manga.translator.overlay.erase.model.AotMaskBuilder
+import com.manga.translator.overlay.erase.model.AotMaskFill
+import com.manga.translator.overlay.erase.model.AotRect
+import com.manga.translator.overlay.erase.model.AotRoiPlanner
 import com.manga.translator.translate.Bubble
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
@@ -23,8 +30,13 @@ import kotlin.math.max
 import kotlin.math.min
 
 class TieredEraseProcessor(
-    private val analyzer: EraseComplexityAnalyzer = EraseComplexityAnalyzer()
+    private val analyzer: EraseComplexityAnalyzer = EraseComplexityAnalyzer(),
+    /** 「模型擦字」档用的 AOT 推理引擎；null = 不启用模型（行为与历史版本一致）。 */
+    private val modelEngine: AotInpaintEngine? = null
 ) {
+    private val maskBuilder = AotMaskBuilder()
+    private val inkMaskBuilder = AotInkMaskBuilder()
+    private val modelConfig = AotInpaintConfig()
     private val cache = object : LruCache<String, List<CachedPatch>>(8) {
         override fun entryRemoved(evicted: Boolean, key: String, oldValue: List<CachedPatch>, newValue: List<CachedPatch>?) {
             if (!evicted) return
@@ -65,6 +77,7 @@ class TieredEraseProcessor(
     /**
      * @param cleanedForAllBubbles true 时 solid 气泡也从 [cleanedImage] 裁切（浏览器链路
      *   「inpaint 清理图」选项）：整页 inpaint 出来的背景纹理连续一致，不会留下贴片色差。
+     * @param modelEnabled true = 「模型擦字」档：复杂背景气泡先走 AOT 推理，失败再回落既有路径。
      */
     fun erasePage(
         source: Bitmap,
@@ -73,10 +86,14 @@ class TieredEraseProcessor(
         policy: EraseStrategyPolicy,
         onPerf: ((tag: String, extra: String?) -> Unit)? = null,
         cleanedImage: Bitmap? = null,
-        cleanedForAllBubbles: Boolean = false
+        cleanedForAllBubbles: Boolean = false,
+        modelEnabled: Boolean = false
     ): List<ErasePatch> {
         if (bubbles.isEmpty()) return emptyList()
-        val key = buildCacheKey(pageHash, bubbles, policy, cleanedImage != null, cleanedForAllBubbles)
+        val modelActive = modelEnabled && modelEngine != null
+        val key = buildCacheKey(
+            pageHash, bubbles, policy, cleanedImage != null, cleanedForAllBubbles, modelActive
+        )
         val cached = cache.get(key)
         if (cached != null) {
             onPerf?.invoke("erase_apply", "cache_hit=true policy=${policy.name} patches=${cached.size}")
@@ -85,18 +102,25 @@ class TieredEraseProcessor(
                     bitmap = patch.bitmap.copy(Bitmap.Config.ARGB_8888, false),
                     srcRect = RectF(patch.srcRect),
                     renderRect = RectF(patch.srcRect),
-                    bubbleId = patch.bubbleId
+                    bubbleId = patch.bubbleId,
+                    fromCleanedImage = patch.fromCleanedImage,
+                    fromModel = patch.fromModel
                 )
             }
         }
 
-        onPerf?.invoke("erase_prepare", "bubbles=${bubbles.size}")
+        onPerf?.invoke("erase_prepare", "bubbles=${bubbles.size} model=$modelActive")
         val summary = hashMapOf<EraseStrategy, Int>()
         val patches = mutableListOf<ErasePatch>()
         var replacedPixels = 0L
         var candidatePixels = 0L
         var narrationPatched = 0
         var cleanedPatched = 0
+        var modelApplied = 0
+        var modelFallback = 0
+        var modelSkipped = 0
+        var modelMs = 0L
+        var modelRoiMax = ""
         val startedAt = SystemClock.elapsedRealtime()
 
         bubbles.forEachIndexed { index, bubble ->
@@ -104,6 +128,45 @@ class TieredEraseProcessor(
                 return@forEachIndexed
             }
             val isSolid = isSolidBubble(bubble)
+
+            // 【模型擦字】复杂背景气泡优先走 AOT 推理。
+            // 纯色气泡不进来：直填背景色本来就是像素级正确，走模型只会更慢。
+            var analyzedComplexity: EraseComplexity? = null
+            if (modelActive && !isSolid) {
+                val complexity = analyzer.analyze(source, bubble)
+                analyzedComplexity = complexity
+                if (complexity.isComplex) {
+                    val budgetLeft = modelMs < modelConfig.pageBudgetMs &&
+                        modelApplied < modelConfig.maxBubblesPerPage
+                    if (!budgetLeft) {
+                        modelSkipped++
+                        onPerf?.invoke("erase_model", "skip=budget applied=$modelApplied ms=$modelMs")
+                    } else {
+                        val attempt = createModelPatch(source, bubble, index)
+                        if (attempt.patch != null) {
+                            patches += attempt.patch
+                            modelApplied++
+                            modelMs += attempt.elapsedMs
+                            narrationPatched++
+                            modelRoiMax = attempt.roiLabel
+                            onPerf?.invoke(
+                                "erase_model",
+                                "hit=true roi=${attempt.roiLabel} ms=${attempt.elapsedMs} ${attempt.reason}"
+                            )
+                            return@forEachIndexed
+                        }
+                        if (attempt.failed) {
+                            modelFallback++
+                        } else {
+                            modelSkipped++
+                        }
+                        onPerf?.invoke(
+                            "erase_model",
+                            "skip=${attempt.reason} failed=${attempt.failed} roi=${attempt.roiLabel}"
+                        )
+                    }
+                }
+            }
 
             // 非 solid（旁白/透明面板）：优先从整页清理图（inpaint 去字原图）裁切贴片，
             // 纹理直接来自原图背景，避免纯色块/墨色替换带来的色差，观感接近参考项目。
@@ -122,9 +185,10 @@ class TieredEraseProcessor(
                 }
             }
 
-            val complexity = analyzer.analyze(source, bubble)
+            val complexity = analyzedComplexity ?: analyzer.analyze(source, bubble)
             var strategy = resolveStrategy(policy, complexity)
-            val elapsed = SystemClock.elapsedRealtime() - startedAt
+            // 预算计时扣除模型耗时：模型慢不该让后续气泡的 OpenCV 策略集体降级。
+            val elapsed = SystemClock.elapsedRealtime() - startedAt - modelMs
             if (elapsed > ERASE_BUDGET_MS && strategy == EraseStrategy.OPENCV_INPAINT) {
                 strategy = EraseStrategy.EDGE_AWARE_FILL
             }
@@ -186,7 +250,12 @@ class TieredEraseProcessor(
         }
         onPerf?.invoke(
             "erase_apply",
-            "cache_hit=false policy=${policy.name} fast=$fast edge=$edge opencv=$cv patches=${patches.size} narration_patched=$narrationPatched erase_dark_replace_ratio=${"%.3f".format(ratio)} cleaned=${cleanedImage != null} cleaned_patched=$cleanedPatched"
+            "cache_hit=false policy=${policy.name} fast=$fast edge=$edge opencv=$cv " +
+                "patches=${patches.size} narration_patched=$narrationPatched " +
+                "erase_dark_replace_ratio=${"%.3f".format(ratio)} cleaned=${cleanedImage != null} " +
+                "cleaned_patched=$cleanedPatched model=$modelActive model_applied=$modelApplied " +
+                "model_fallback=$modelFallback model_skipped=$modelSkipped model_ms=$modelMs " +
+                "model_roi=$modelRoiMax"
         )
 
         cache.put(
@@ -195,7 +264,9 @@ class TieredEraseProcessor(
                 CachedPatch(
                     bitmap = patch.bitmap.copy(Bitmap.Config.ARGB_8888, false),
                     srcRect = RectF(patch.srcRect),
-                    bubbleId = patch.bubbleId
+                    bubbleId = patch.bubbleId,
+                    fromCleanedImage = patch.fromCleanedImage,
+                    fromModel = patch.fromModel
                 )
             }
         )
@@ -237,6 +308,161 @@ class TieredEraseProcessor(
             fromCleanedImage = true
         )
     }
+
+    /**
+     * 【模型擦字】用 AOT 推理重建文字区域。
+     *
+     * 定位**只用检测结果**：OCR 逐行框 → ROI（[AotRoiPlanner]）→ mask（[AotMaskBuilder]）。
+     * 颜色判据只在 [EraseComplexityAnalyzer] 里回答「该不该走模型」，不参与找区域 ——
+     * 实测在渐变/多彩背景上用颜色判 ROI，会判出 55%–72% 墨迹、包围盒等于整图，
+     * 单枚气泡推理 3.8–7.3 秒。
+     *
+     * 尺寸策略：**1:1 零缩放**。缩放会把漫画网点糊成灰块，而模型输入 H/W 本身是动态的，
+     * 没有缩放的必要（实测 128×96 → 51ms，694×354 → 1056ms，成本随面积走）。
+     *
+     * 返回的贴片 mask 外逐像素等于原图（[AotInpaintEngine] 内部保证），
+     * 所以这里不需要 alpha 边缘过渡，直接整块贴上去就是无缝的。
+     */
+    private fun createModelPatch(source: Bitmap, bubble: Bubble, bubbleId: Int): ModelAttempt {
+        val engine = modelEngine
+            ?: return ModelAttempt(null, "no_engine", true, 0L, "-")
+        if (source.isRecycled || source.width <= 0 || source.height <= 0) {
+            return ModelAttempt(null, "no_source", true, 0L, "-")
+        }
+        val startedAt = SystemClock.elapsedRealtime()
+        // 0 外扩：分辨率交给 AotRoiPlanner 统一处理，避免两处各加一次 padding。
+        val contentRect = analyzer.bubbleToRoi(source, bubble, 0).toAotRect()
+        val lineRects = pixelLineBoxes(source, bubble)
+
+        // 第一轮按标准 ROI；如果 mask 覆盖率过高（ROI 贴着文字、没有上下文），
+        // 扩大一圈再试一次 —— 覆盖率闸门的意义是「别让模型只能填平均色」，
+        // 而扩大 ROI 本身就是在给它上下文，比直接放弃更有用。
+        //
+        // 裁切提到建 mask 之前：墨迹模式要在**裁切后的像素**上找笔画，拿不到原图坐标也没关系。
+        var extraPad = 0
+        var plan = AotRoiPlanner.plan(
+            sourceWidth = source.width,
+            sourceHeight = source.height,
+            contentRect = contentRect,
+            lineBoxes = lineRects,
+            config = modelConfig,
+            extraPadPx = extraPad
+        )
+        plan.skipReason?.let { reason ->
+            return ModelAttempt(
+                null, reason, false, SystemClock.elapsedRealtime() - startedAt,
+                "${plan.roi.width}x${plan.roi.height}"
+            )
+        }
+        var roiBitmap = cropCopy(source, plan.roi)
+            ?: return ModelAttempt(
+                null, "crop_failed", true, SystemClock.elapsedRealtime() - startedAt,
+                "${plan.roi.width}x${plan.roi.height}"
+            )
+        var mask = buildMask(plan, roiBitmap)
+        if (mask?.skipReason?.startsWith("coverage:") == true) {
+            val retryPlan = AotRoiPlanner.plan(
+                sourceWidth = source.width,
+                sourceHeight = source.height,
+                contentRect = contentRect,
+                lineBoxes = lineRects,
+                config = modelConfig,
+                extraPadPx = COVERAGE_RETRY_EXTRA_PAD_PX
+            )
+            val retryBitmap = retryPlan.takeIf { it.skipReason == null }?.let { cropCopy(source, it.roi) }
+            val retryMask = retryBitmap?.let { buildMask(retryPlan, it) }
+            if (retryBitmap != null && retryMask?.skipReason == null) {
+                roiBitmap.recycle()
+                roiBitmap = retryBitmap
+                plan = retryPlan
+                mask = retryMask
+                extraPad = COVERAGE_RETRY_EXTRA_PAD_PX
+            } else {
+                retryBitmap?.recycle()
+            }
+        }
+        val roi = plan.roi
+        val roiLabel = "${roi.width}x${roi.height}"
+        if (roi.isEmpty) {
+            roiBitmap.recycle()
+            return ModelAttempt(null, "empty_roi", false, SystemClock.elapsedRealtime() - startedAt, roiLabel)
+        }
+        val ready = mask
+        if (ready == null || ready.skipReason != null) {
+            roiBitmap.recycle()
+            val reason = ready?.skipReason ?: "no_lines"
+            return ModelAttempt(null, "mask:$reason", false, SystemClock.elapsedRealtime() - startedAt, roiLabel)
+        }
+        val maskCoverage = ready.coverage
+
+        val result = try {
+            engine.inpaint(roiBitmap, ready.data)
+        } finally {
+            // 推理已返回独立位图，ROI 副本可以立刻释放（整页图可能有几十枚气泡）。
+            roiBitmap.recycle()
+        }
+        val elapsed = SystemClock.elapsedRealtime() - startedAt
+        if (result == null) {
+            return ModelAttempt(null, "infer_failed", true, elapsed, roiLabel)
+        }
+        if (result.bitmap.isRecycled) {
+            return ModelAttempt(null, "infer_recycled", true, elapsed, roiLabel)
+        }
+        val srcRect = RectF(roi.left.toFloat(), roi.top.toFloat(), roi.right.toFloat(), roi.bottom.toFloat())
+        return ModelAttempt(
+            patch = ErasePatch(
+                bitmap = result.bitmap,
+                srcRect = srcRect,
+                renderRect = RectF(srcRect),
+                bubbleId = bubbleId,
+                fromModel = true
+            ),
+            reason = "hit cov=${"%.2f".format(maskCoverage)} pad=$extraPad infer_ms=${result.inferMs} " +
+                "padded=${result.paddedWidth}x${result.paddedHeight}",
+            failed = false,
+            elapsedMs = elapsed,
+            roiLabel = roiLabel
+        )
+    }
+
+    /** 按配置的填充方式建 mask；plan 有 skipReason 时直接返回 null（省一次全像素写）。 */
+    private fun buildMask(plan: AotRoiPlanner.Plan, roi: Bitmap): AotMaskBuilder.Result? {
+        if (plan.skipReason != null || plan.roi.isEmpty) return null
+        if (modelConfig.maskFill == AotMaskFill.INK_DILATED) {
+            return inkMaskBuilder.build(roi, plan.localLineRects)
+        }
+        return maskBuilder.build(
+            width = plan.roi.width,
+            height = plan.roi.height,
+            lineRects = plan.localLineRects,
+            fill = modelConfig.maskFill
+        )
+    }
+
+    /** 把 [Bubble.lineBoxes]（百分比）换算成原图像素行框。 */
+    private fun pixelLineBoxes(source: Bitmap, bubble: Bubble): List<AotRect> {
+        val rows = bubble.lineBoxes ?: return emptyList()
+        if (rows.isEmpty()) return emptyList()
+        val out = ArrayList<AotRect>(rows.size)
+        for (row in rows) {
+            if (row.size < 4) continue
+            out += AotRect.fromPercentRow(row, source.width, source.height)
+        }
+        return out
+    }
+
+    private fun cropCopy(source: Bitmap, roi: AotRect): Bitmap? {
+        if (roi.isEmpty) return null
+        val crop = runCatching {
+            Bitmap.createBitmap(source, roi.left, roi.top, roi.width, roi.height)
+        }.getOrNull() ?: return null
+        // createBitmap 与 source 共享像素缓冲：先复制再回收，避免后续 recycle 影响原图。
+        val copy = runCatching { crop.copy(Bitmap.Config.ARGB_8888, false) }.getOrNull()
+        crop.recycle()
+        return copy
+    }
+
+    private fun Rect.toAotRect(): AotRect = AotRect(left, top, right, bottom)
 
     private fun createLocalPatch(
         source: Bitmap,
@@ -602,7 +828,8 @@ class TieredEraseProcessor(
         bubbles: List<Bubble>,
         policy: EraseStrategyPolicy,
         hasCleanedImage: Boolean = false,
-        cleanedForAllBubbles: Boolean = false
+        cleanedForAllBubbles: Boolean = false,
+        modelActive: Boolean = false
     ): String {
         val digest = MessageDigest.getInstance("SHA-256")
         digest.update(CACHE_KEY_VERSION.toByteArray(Charsets.UTF_8))
@@ -610,6 +837,9 @@ class TieredEraseProcessor(
         digest.update(policy.name.toByteArray(Charsets.UTF_8))
         digest.update("cleaned=$hasCleanedImage".toByteArray(Charsets.UTF_8))
         digest.update("cleaned_all=$cleanedForAllBubbles".toByteArray(Charsets.UTF_8))
+        // 引擎档位必须进键：同一页在「精细擦字」和「模型擦字」下贴片内容完全不同，
+        // 不区分会让切档后仍然命中旧档的缓存（观感像是切了没生效）。
+        digest.update("model=$modelActive".toByteArray(Charsets.UTF_8))
         bubbles.forEachIndexed { index, bubble ->
             val keyPart =
                 "$index,${bubble.x},${bubble.y},${bubble.w},${bubble.h}," +
@@ -631,7 +861,23 @@ class TieredEraseProcessor(
     private data class CachedPatch(
         val bitmap: Bitmap,
         val srcRect: RectF,
-        val bubbleId: Int
+        val bubbleId: Int,
+        val fromCleanedImage: Boolean = false,
+        val fromModel: Boolean = false
+    )
+
+    /**
+     * 一次「走模型」的尝试结果。三态而不是 nullable + 异常：
+     * - [patch] != null → 成功
+     * - [failed] = true → 引擎/推理出错，调用方计入「回退」
+     * - [failed] = false → 闸门主动跳过（ROI 超限、mask 覆盖过大、没有逐行框），调用方计入「跳过」
+     */
+    private data class ModelAttempt(
+        val patch: ErasePatch?,
+        val reason: String,
+        val failed: Boolean,
+        val elapsedMs: Long,
+        val roiLabel: String
     )
 
     private data class PatchBuildResult(
@@ -652,7 +898,7 @@ class TieredEraseProcessor(
     companion object {
         private const val TAG = "TieredEraseProcessor"
 
-private const val DARK_LUMA_THRESHOLD = 190f
+        private const val DARK_LUMA_THRESHOLD = 190f
         private const val BRIGHT_INK_LUMA_THRESHOLD = 225f
         private const val BRIGHT_FILL_LUMA_GUARD = 200f
         private const val HIGH_VARIANCE_THRESHOLD = 800f
@@ -665,6 +911,9 @@ private const val DARK_LUMA_THRESHOLD = 190f
         private const val EDGE_PADDING_PX = 4
         // 清理图裁切贴片的外扩：需 >= mask 最大膨胀半径（8px），保证裁切边是未 inpaint 的原图像素，无缝衔接。
         private const val CLEANED_PATCH_PAD_PX = 10
+        // mask 覆盖过高时扩大 ROI 重试一次：一次 48px 外扩即可把 85%+ 的覆盖降到几十个百分点，
+        // 代价是多推理一次（只在「本来就要放弃这枚气泡」的情况下发生）。
+        private const val COVERAGE_RETRY_EXTRA_PAD_PX = 48
 
         private const val EDGE_VARIANCE_TRIGGER = 320f
         private const val EDGE_DENSITY_TRIGGER = 0.16f
@@ -672,6 +921,6 @@ private const val DARK_LUMA_THRESHOLD = 190f
         // OpenCV inpaint 单气泡约 50-150ms；预算过小会在首个气泡后就全部降级为 EDGE_AWARE_FILL。
         // 提高到 3000ms，让一页（约 10-20 个气泡）都能走整块背景纹理恢复，接近参考项目 cleaned image 观感。
         private const val ERASE_BUDGET_MS = 3000L
-        private const val CACHE_KEY_VERSION = "erase_v5|opencv_enabled|cleaned_image|cleaned_all"
+        private const val CACHE_KEY_VERSION = "erase_v6|opencv_enabled|cleaned_image|cleaned_all|engine"
     }
 }

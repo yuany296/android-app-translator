@@ -269,7 +269,20 @@ class MlKitLocalTextDetector : LocalTextDetector {
                         elements = elements
                     )
                 }
-                val splitWorkBlocks = MlKitDetachedClusterSplitter.split(workBlocks) { element ->
+                // 同行归并（2026-11-20，issue② 终修的源头层）：爆炸泡被切片接缝横切时，
+                // 一行会被 ML Kit 报成两个纵向重叠的 lineBox（정 / 화.）→ lineCount=2、
+                // text 带 \n → 下游所有「守原文行数」的逻辑守着不存在的第 2 行。
+                // 先归并同行片段，再做拟声词拆散（见 MlKitSameRowLineMerger）。
+                val rowMergedBlocks = MlKitSameRowLineMerger.merge(workBlocks)
+                if (rowMergedBlocks.map { it.text } != workBlocks.map { it.text }) {
+                    Log.d(
+                        TAG,
+                        "mlkit_same_row_merge from=" +
+                            workBlocks.joinToString("ˌ") { it.text.replace('\n', '⏎').take(12) } +
+                            " to=" + rowMergedBlocks.joinToString("ˌ") { it.text.replace('\n', '⏎').take(12) }
+                    )
+                }
+                val splitWorkBlocks = MlKitDetachedClusterSplitter.split(rowMergedBlocks) { element ->
                     val tight = TextInkBounds.findInBitmap(
                         work,
                         element.left.toInt(),
@@ -286,10 +299,26 @@ class MlKitLocalTextDetector : LocalTextDetector {
                         )
                     }
                 }
-                if (splitWorkBlocks.map { it.text } != workBlocks.map { it.text }) {
-                    val before = workBlocks.map { it.text.replace('\n', '⏎').take(12) }
+                if (splitWorkBlocks.map { it.text } != rowMergedBlocks.map { it.text }) {
+                    val before = rowMergedBlocks.map { it.text.replace('\n', '⏎').take(12) }
                     val after = splitWorkBlocks.map { it.text.replace('\n', '⏎').take(12) }
-                    Log.d(TAG, "mlkit_cluster_split from=${before.size} to=${after.size} before=$before after=$after")
+                    // 2026-11-04：带上元素框/行号 —— 排障时能直接量「词距 vs 行高」，
+                    // 判断是「正常词距被拆」还是「拟声词之间的大空隙该拆」。
+                    // 限块数/元素数，避免超过 logcat 单行上限被截断。
+                    val elements = workBlocks.take(3).joinToString(separator = " | ") { block ->
+                        block.text.replace('\n', '⏎').take(8) + ":" +
+                            block.elements.orEmpty().take(6).joinToString(separator = " ") { element ->
+                                "[${element.text.replace('\n', '⏎').take(6)}" +
+                                    " l=${element.left.toInt()} t=${element.top.toInt()}" +
+                                    " r=${element.right.toInt()} b=${element.bottom.toInt()}" +
+                                    " ln=${element.lineIndex}]"
+                            }
+                    }
+                    Log.d(
+                        TAG,
+                        "mlkit_cluster_split from=${before.size} to=${after.size} " +
+                            "before=$before after=$after elements=$elements"
+                    )
                 }
                 splitWorkBlocks.map { block ->
                     TextBlock(

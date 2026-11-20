@@ -184,17 +184,38 @@ class SettingsRepository(context: Context) {
     }
 
     /**
-     * 内嵌浏览器「inpaint 清理图」开关（2026-09-28）。
+     * 擦字引擎档位（2026-11-20 起为两档：快速贴片 / 精细擦字；「模型擦字」实测不可用已撤下）。
      *
-     * 独立于 [AppSettings]：它只影响浏览器渲染观感，不属于翻译 API 档案，
-     * 放在档案里会被「切换配置档案 → saveSettings」连带重置。
+     * 迁移规则：读不到新 key 时回退旧布尔 [KEY_BROWSER_INPAINT_CLEAN]
+     * （true → [EraseEngine.OPENCV]，false → [EraseEngine.FAST]），并把结果写回新 key。
+     * **旧 key 保留不动**，随时可以回退到上一版；写回是一次性幂等操作。
+     *
+     * 为什么不是「只读新 key，默认值给 OPENCV」：老用户关过清理图的话，
+     * 升级后会被静默改回「精细擦字」，观感与耗时都变了却没有任何提示。
+     *
+     * 已撤下的档位（AOT）由 [EraseEngine.fromId] 静默回落默认档，避免老设置把界面
+     * 推进一个下拉里不存在的选项。
      */
-    fun isBrowserInpaintCleanEnabled(): Boolean {
-        return prefs.getBoolean(KEY_BROWSER_INPAINT_CLEAN, true)
+    fun browserEraseEngine(): EraseEngine {
+        // 独立于 [AppSettings]：它只影响浏览器渲染观感，不属于翻译 API 档案，
+        // 放在档案里会被「切换配置档案 → saveSettings」连带重置。
+        val stored = prefs.getString(KEY_BROWSER_ERASE_ENGINE, null)
+        if (stored != null) return EraseEngine.fromId(stored)
+        val migrated = if (prefs.getBoolean(KEY_BROWSER_INPAINT_CLEAN, true)) {
+            EraseEngine.OPENCV
+        } else {
+            EraseEngine.FAST
+        }
+        prefs.edit().putString(KEY_BROWSER_ERASE_ENGINE, migrated.id).apply()
+        return migrated
     }
 
-    fun setBrowserInpaintCleanEnabled(enabled: Boolean) {
-        prefs.edit().putBoolean(KEY_BROWSER_INPAINT_CLEAN, enabled).apply()
+    fun setBrowserEraseEngine(engine: EraseEngine) {
+        prefs.edit()
+            .putString(KEY_BROWSER_ERASE_ENGINE, engine.id)
+            // 同步旧 key：上一版 APK 回退时读到的仍是用户最近一次的真实选择。
+            .putBoolean(KEY_BROWSER_INPAINT_CLEAN, engine.needsCleanedImage)
+            .apply()
     }
 
     /**
@@ -246,6 +267,40 @@ class SettingsRepository(context: Context) {
     }
 
     /**
+     * 翻译「跨页上下文」开关（2026-11-12，默认开）。
+     *
+     * 参考 BallonsTranslator 的「+翻译历史」：翻译新页时把最近几页**已定稿**的
+     * 台词注入提示词，统一人名、代词（他/她）与语气。只影响**句子缓存未命中**的
+     * 新句（命中的句子沿用既定译文是刻意行为），token 成本受字符预算约束。
+     *
+     * 独立于 [AppSettings]：翻译行为偏好不属于翻译 API 档案，不能跟着配置档案
+     * 切换被重置（与 [isLowQualityVisionOcrEnabled] 同一口径）。仅云端引擎生效。
+     */
+    fun isTranslationHistoryContextEnabled(): Boolean {
+        return prefs.getBoolean(KEY_TRANSLATION_HISTORY_CONTEXT, true)
+    }
+
+    fun setTranslationHistoryContextEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TRANSLATION_HISTORY_CONTEXT, enabled).apply()
+    }
+
+    /**
+     * 翻译「带图翻译」开关（2026-11-12，**默认关**）。
+     *
+     * 参考 manga-image-translator chatgpt_2stage 的 stage2_send_image：把页面图随
+     * 翻译请求一起发给**多模态**翻译模型，让模型看到说话人/场景/拟声词样式。
+     * 默认关：只有翻译模型本身支持视觉才有意义，且会增加耗时与 token；模型不支持时
+     * 自动降级纯文本重发（见 OpenAiVisionClient 的 translate_image_fallback）。
+     */
+    fun isTranslationVisionContextEnabled(): Boolean {
+        return prefs.getBoolean(KEY_TRANSLATION_VISION_CONTEXT, false)
+    }
+
+    fun setTranslationVisionContextEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TRANSLATION_VISION_CONTEXT, enabled).apply()
+    }
+
+    /**
      * 内嵌浏览器默认搜索引擎（2026-09-28 用户反馈：写死 Google，国内用不了）。
      * 同样是独立 pref（不属于翻译 API 档案），默认 [BrowserSearchEngine.DEFAULT] = 必应。
      */
@@ -283,7 +338,7 @@ class SettingsRepository(context: Context) {
      * 旋转屏幕、分屏、换设备后仍落在相同的相对位置，恢复时再按当前容器夹紧。
      *
      * 独立于 [AppSettings]：悬浮球位置不属于翻译 API 档案，不能跟着配置档案切换被重置
-     * （与 [isBrowserInpaintCleanEnabled] / [isBrowserDomOverlayEnabled] 同一口径）。
+     * （与 [browserEraseEngine] / [isBrowserDomOverlayEnabled] 同一口径）。
      */
     fun getBrowserFloatingBallPosition(): BrowserFloatingBallPosition? {
         val x = prefs.getFloat(KEY_BROWSER_FLOATING_BALL_X_RATIO, Float.NaN)
@@ -522,6 +577,8 @@ class SettingsRepository(context: Context) {
         const val KEY_BAIDU_TRANSLATE_APP_ID = "baidu_translate_app_id"
         const val KEY_BAIDU_TRANSLATE_SECRET_KEY = "baidu_translate_secret_key"
         const val KEY_BROWSER_INPAINT_CLEAN = "browser_inpaint_clean"
+        /** 擦字引擎三档（2026-11-20）。取代 [KEY_BROWSER_INPAINT_CLEAN]，旧 key 保留做迁移。 */
+        const val KEY_BROWSER_ERASE_ENGINE = "browser_erase_engine"
         const val KEY_BROWSER_DOM_OVERLAY = "browser_dom_overlay"
         const val KEY_VISION_MODEL = "vision_model"
         const val KEY_LOW_QUALITY_VISION_OCR = "low_quality_vision_ocr"
@@ -532,6 +589,8 @@ class SettingsRepository(context: Context) {
         const val KEY_BROWSER_FLOATING_BALL_X_RATIO = "browser_floating_ball_x_ratio"
         const val KEY_BROWSER_FLOATING_BALL_Y_RATIO = "browser_floating_ball_y_ratio"
         const val KEY_BROWSER_SOURCE_LANGUAGE = "browser_source_language"
+        const val KEY_TRANSLATION_HISTORY_CONTEXT = "translation_history_context"
+        const val KEY_TRANSLATION_VISION_CONTEXT = "translation_vision_context"
         const val DEFAULT_THINKING_BUDGET = 8192
         const val BAIDU_OCR_MONTHLY_LIMIT = 500
     }

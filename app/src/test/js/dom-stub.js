@@ -134,8 +134,19 @@ function makeDocument() {
       if (!value) return null;
       return value[axis];
     }
+    // 行数守卫注入（2026-11-20）：`__mtStubContentScroll` 以同样的方式强制
+    // `.mt-bubble-content` 的 scrollHeight —— probeLineCount 读的是**内容层**的高度
+    // （行数 = 内容高 ÷ 行高），测「行数约束拟合」必须能控制它。
+    function contentScroll(el, axis) {
+      const forced = globalThis.__mtStubContentScroll;
+      if (!forced || axis !== "height" || !el._className.includes("mt-bubble-content")) return null;
+      const value = typeof forced === "function" ? forced(el) : forced;
+      return typeof value === "number" ? value : null;
+    }
     Object.defineProperty(el, "scrollHeight", {
       get() {
+        const forcedContent = contentScroll(el, "height");
+        if (forcedContent != null) return forcedContent;
         const forced = probeScroll(el, "height");
         return forced == null ? el._scrollHeight : forced;
       }
@@ -276,7 +287,12 @@ function install() {
       return {
         position: computed.position || "static",
         overflowX: computed.overflowX || "visible",
-        overflowY: computed.overflowY || "visible"
+        overflowY: computed.overflowY || "visible",
+        // probeLineCount / renderedLineCount 读行高与内容层 padding（2026-11-20）：
+        // 未设置时返回 undefined，渲染层自行走「字号 × 1.48」兜底。
+        lineHeight: computed.lineHeight,
+        paddingTop: computed.paddingTop,
+        paddingBottom: computed.paddingBottom
       };
     }
   };

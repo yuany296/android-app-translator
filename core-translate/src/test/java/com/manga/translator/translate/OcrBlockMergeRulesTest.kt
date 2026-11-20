@@ -319,4 +319,56 @@ class OcrBlockMergeRulesTest {
     private val b = "접속종료를 하려면 죽거나"
     private val c = "접속게이트로 돌아가거나"
     private val d = "두 가지 밖에 없는데…!!"
+
+    // ------------------------------------------------------------------
+    // 字号闸的「同列堆叠」例外（2026-11-19）：真机案例（emulator logcat
+    // `block_merge_reject reason=FONT_SCALE gap=98>98 lh=89
+    //  a=463,72,349x109 b=466,0,351x69`）—— 4 行气泡被 ML Kit 拆成上下两块，
+    // 上块 109px 高报 1 行（行高 109）vs 下块 69px（行高 69），比例 0.63 < 0.65
+    // 被 FONT_SCALE 拒，一个气泡翻成了两段两种字号。两块左右边缘几乎重合
+    // （Δleft=3 / Δright=5 / 宽 350），是同一段的上下行。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun sameColumnStackedBlocksMergeDespiteFontScale() {
+        val upper = block(
+            id = 0,
+            text = lines("그럼 그때", "알려줄 테니", "그동안은 초상화에서"),
+            left = 463f, top = 72f, right = 812f, bottom = 181f,
+            lineCount = 1 // 行数误报：3 行报成 1 行 → 行高 109
+        )
+        val lower = block(
+            id = 1,
+            text = "쉬고 있어.",
+            left = 466f, top = 0f, right = 817f, bottom = 69f,
+            lineCount = 1
+        )
+        val decision = OcrBlockMergeRules.shouldMerge(upper, lower)
+        assertTrue(
+            "同列堆叠 + 边缘重合应跳过字号闸并合并（actual=${decision.reason} gap=${decision.gapPx}）",
+            decision.merge
+        )
+        assertEquals(OcrMergeReason.PARAGRAPH, decision.reason)
+    }
+
+    @Test
+    fun differentColumnStackedBlocksStillRejectedByFontScale() {
+        // 对照：同样 109 vs 69 的行高差，但左右边缘错开（两个独立气泡/标题+注释
+        // 形态）→ 字号闸仍然生效。
+        val upper = block(
+            id = 0,
+            text = "큰 글씨",
+            left = 100f, top = 72f, right = 449f, bottom = 181f,
+            lineCount = 1
+        )
+        val lower = block(
+            id = 1,
+            text = "작은 글씨",
+            left = 500f, top = 0f, right = 851f, bottom = 69f,
+            lineCount = 1
+        )
+        val decision = OcrBlockMergeRules.shouldMerge(upper, lower)
+        assertFalse(decision.merge)
+        assertEquals(OcrMergeReason.FONT_SCALE, decision.reason)
+    }
 }

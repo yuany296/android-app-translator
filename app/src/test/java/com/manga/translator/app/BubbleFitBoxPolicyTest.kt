@@ -81,6 +81,93 @@ class BubbleFitBoxPolicyTest {
     }
 
     // ------------------------------------------------------------------
+    // 横向硬上限：字号/行数「和原图一样」（2026-11-20 模拟器实测）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun widthCapStopsTranslationFromWrappingWiderThanOriginal() {
+        // 模拟器现场：字形 542x268@(270,214)，容器把框撑到 996x426（1.84x/1.59x）。
+        // 不封顶 → 译文按 996 折行、单行 900+px 戳出 542 宽的椭圆。
+        val glyph = box(270f, 214f, 812f, 482f)
+        // 容器内缩 4px 后正好落到实测的 fit 框四边 43/135/1039/561
+        val container = box(39f, 131f, 1043f, 565f)
+        val uncapped = BubbleFitBoxPolicy.expandSymmetrically(glyph, container, 4f)
+        assertEquals(542f, glyph.width, 0.01f)
+        assertEquals(996f, uncapped.width, 1f)
+        assertEquals(426f, uncapped.height, 1f)
+        val capped = BubbleFitBoxPolicy.expandSymmetrically(
+            glyph = glyph,
+            container = container,
+            insetPx = 4f,
+            maxWidthRatio = 1.15f
+        )
+        assertEquals(542f * 1.15f, capped.width, 0.5f)
+        // 宽度封顶后中心不动（锚点=字形框中点，位置绝不漂）
+        assertEquals(541f, (capped.left + capped.right) / 2f, 0.01f)
+        assertEquals(348f, (capped.top + capped.bottom) / 2f, 0.01f)
+        // 纵向不受横向封顶影响，仍然吃满容器空白
+        assertEquals(uncapped.height, capped.height, 0.01f)
+    }
+
+    @Test
+    fun widthCapNeverShrinksBelowGlyph() {
+        // 上限比字形框还窄时（maxWidthRatio < 1）按 1 处理：只扩不缩的规则不能破
+        val glyph = box(100f, 200f, 180f, 260f)
+        val fit = BubbleFitBoxPolicy.expandSymmetrically(
+            glyph = glyph,
+            container = box(40f, 120f, 240f, 340f),
+            insetPx = 4f,
+            maxWidthRatio = 0.5f
+        )
+        assertEquals(80f, fit.width, 0.01f)
+        assertEquals(glyph.left, fit.left, 0.01f)
+        assertEquals(glyph.right, fit.right, 0.01f)
+    }
+
+
+    // ------------------------------------------------------------------
+    // confineToBubbleBox：容器不许越出气泡框（2026-11-20 用户口径）
+    // ------------------------------------------------------------------
+
+    @Test
+    fun bubbleBoxClampsContainerThatLeakedOntoThePanel() {
+        // 模拟器现场：字形框 542 宽，内壁扫描把容器量到 996（白泡画在白面板上）。
+        // 气泡区域框 700 宽才是不越界的那个答案。
+        val glyph = box(270f, 214f, 812f, 482f)
+        val leaked = box(43f, 135f, 1039f, 561f)
+        val bubbleBox = box(190f, 130f, 890f, 560f)
+        val confined = BubbleFitBoxPolicy.confineToBubbleBox(glyph, leaked, bubbleBox, 3.0f)
+        assertEquals(190f, confined.left, 0.01f)
+        assertEquals(890f, confined.right, 0.01f)
+        // 纵向不夹（行数只由宽度决定）
+        assertEquals(135f, confined.top, 0.01f)
+        assertEquals(561f, confined.bottom, 0.01f)
+    }
+
+    @Test
+    fun bubbleBoxIgnoredWhenItWouldSqueezeBelowGlyph() {
+        // 区域框比字形框还窄 → 不能用它夹，否则译文只能缩字号
+        val glyph = box(270f, 214f, 812f, 482f)
+        val container = box(200f, 130f, 900f, 560f)
+        val tooNarrow = box(300f, 130f, 800f, 560f)
+        assertEquals(container, BubbleFitBoxPolicy.confineToBubbleBox(glyph, container, tooNarrow, 3.0f))
+    }
+
+    @Test
+    fun bubbleBoxIgnoredWhenItDoesNotWrapGlyphOrIsAbsurd() {
+        val glyph = box(270f, 214f, 812f, 482f)
+        val container = box(200f, 130f, 900f, 560f)
+        // 右侧没包住
+        val notWrapping = box(200f, 130f, 700f, 560f)
+        assertEquals(container, BubbleFitBoxPolicy.confineToBubbleBox(glyph, container, notWrapping, 3.0f))
+        // 「整片亮区」型假阳性（远超字形框宽）
+        val huge = box(0f, 0f, 4000f, 3000f)
+        assertEquals(container, BubbleFitBoxPolicy.confineToBubbleBox(glyph, container, huge, 3.0f))
+        // 没有区域框
+        assertEquals(container, BubbleFitBoxPolicy.confineToBubbleBox(glyph, container, null, 3.0f))
+    }
+
+    // ------------------------------------------------------------------
     // credibleContainer：区域框当对话框用的两道闸（2026-10-16 第二级证据）
     // ------------------------------------------------------------------
 

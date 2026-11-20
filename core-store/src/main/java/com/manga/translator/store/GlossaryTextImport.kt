@@ -57,8 +57,10 @@ object GlossaryTextImport {
     /**
      * 解析 JSON 术语。返回 null = 不是可识别的术语 JSON（而不是「解析成功但 0 条」，
      * 后者会返回空列表，交给调用方决定提示）。
+     *
+     * 条目对象可带备注：`note` / `info` / `备注` / `说明`（2026-11-12）。
      */
-    internal fun parseJson(raw: String): List<Pair<String, String>>? {
+    internal fun parseJson(raw: String): List<GlossaryEntry>? {
         val text = clean(raw)
         if (text.isEmpty()) return null
 
@@ -67,7 +69,7 @@ object GlossaryTextImport {
             val array = obj.optJSONArray("glossary")
                 ?: obj.optJSONArray("entries")
                 ?: obj.optJSONArray("terms")
-            if (array != null) return pairsFromArray(array)
+            if (array != null) return entriesFromArray(array)
             // 明确是术语容器但结构不对（比如 entries 不是数组）时，别退化成键值对导进奇怪的东西。
             if (obj.has("glossary") || obj.has("entries") || obj.has("terms")) return null
 
@@ -76,50 +78,57 @@ object GlossaryTextImport {
             val singleTarget = firstString(obj, TARGET_KEYS)
             if (singleSource != null || singleTarget != null) {
                 return if (singleSource != null && singleTarget != null) {
-                    listOf(singleSource to singleTarget)
+                    listOf(GlossaryEntry(singleSource, singleTarget, noteString(obj)))
                 } else {
                     null
                 }
             }
 
-            // 键值对：{"Eren":"艾伦","Levi":"利威尔"}
+            // 键值对：{"Eren":"艾伦","Levi":"利威尔"}（值是字符串，没有备注位）
             val keys = obj.keys()
-            val pairs = mutableListOf<Pair<String, String>>()
+            val pairs = mutableListOf<GlossaryEntry>()
             while (keys.hasNext()) {
                 val key = keys.next().trim()
                 val value = obj.opt(key)
                 if (value !is String) return null
                 val target = value.trim()
-                if (key.isNotEmpty() && target.isNotEmpty()) pairs += key to target
+                if (key.isNotEmpty() && target.isNotEmpty()) pairs += GlossaryEntry(key, target)
             }
             return pairs.ifEmpty { null }
         }
 
         val array = runCatching { JSONArray(text) }.getOrNull() ?: return null
-        return pairsFromArray(array)
+        return entriesFromArray(array)
     }
 
-    internal fun parseMarkdown(raw: String): List<Pair<String, String>> = GlossaryMarkdown.parse(clean(raw))
+    internal fun parseMarkdown(raw: String): List<GlossaryEntry> = GlossaryMarkdown.parse(clean(raw))
 
     private fun clean(raw: String): String = raw.trim().removePrefix("\uFEFF")
 
-    private fun pairsFromArray(array: JSONArray): List<Pair<String, String>>? {
-        val pairs = mutableListOf<Pair<String, String>>()
+    private fun noteString(obj: JSONObject): String = firstString(obj, NOTE_KEYS).orEmpty()
+
+    private fun entriesFromArray(array: JSONArray): List<GlossaryEntry>? {
+        val entries = mutableListOf<GlossaryEntry>()
         for (index in 0 until array.length()) {
             when (val item = array.opt(index)) {
                 is JSONObject -> {
                     val source = firstString(item, SOURCE_KEYS)
                     val target = firstString(item, TARGET_KEYS)
-                    if (source != null && target != null) pairs += source to target
+                    if (source != null && target != null) {
+                        entries += GlossaryEntry(source, target, noteString(item))
+                    }
                 }
                 is JSONArray -> {
                     val source = item.optString(0, "").trim()
                     val target = item.optString(1, "").trim()
-                    if (source.isNotEmpty() && target.isNotEmpty()) pairs += source to target
+                    val note = item.optString(2, "").trim()
+                    if (source.isNotEmpty() && target.isNotEmpty()) {
+                        entries += GlossaryEntry(source, target, note)
+                    }
                 }
             }
         }
-        return pairs.ifEmpty { null }
+        return entries.ifEmpty { null }
     }
 
     private fun firstString(obj: JSONObject, keys: Array<String>): String? {
@@ -132,15 +141,16 @@ object GlossaryTextImport {
 
     private val SOURCE_KEYS = arrayOf("source", "src", "term", "original", "原文", "原词")
     private val TARGET_KEYS = arrayOf("target", "tgt", "translation", "translated", "译文", "译词")
+    private val NOTE_KEYS = arrayOf("note", "info", "remark", "备注", "说明")
 }
 
 /**
- * Markdown 表格解析：首列原文、次列译文。
+ * Markdown 表格解析：首列原文、次列译文，第三列（可选）备注。
  *
  * - 表头 = 分隔行（`| --- | --- |`）的上一行，按 Markdown 语法直接丢弃；
  * - 没有分隔行时，只有首行命中「原文/译文、source/target」等关键字才当表头；
  * - 跳过 ``` / ~~~ 围栏标记本身，围栏里的表格照常解析（方便直接粘贴文档里的示例）；
- * - 支持 `\|` 转义竖线；多于两列时只取前两列。
+ * - 支持 `\|` 转义竖线；多于三列时只取前三列。
  */
 internal object GlossaryMarkdown {
 
@@ -156,7 +166,7 @@ internal object GlossaryMarkdown {
         return lines.size >= 2 && looksLikeHeader(splitCells(lines.first()))
     }
 
-    fun parse(raw: String): List<Pair<String, String>> {
+    fun parse(raw: String): List<GlossaryEntry> {
         val rows = mutableListOf<List<String>>()
         for (line in tableLines(raw)) {
             val cells = splitCells(line)
@@ -172,7 +182,12 @@ internal object GlossaryMarkdown {
         return rows.mapNotNull { cells ->
             val source = cells.getOrNull(0)?.trim().orEmpty()
             val target = cells.getOrNull(1)?.trim().orEmpty()
-            if (source.isEmpty() || target.isEmpty()) null else source to target
+            val note = cells.getOrNull(2)?.trim().orEmpty()
+            if (source.isEmpty() || target.isEmpty()) {
+                null
+            } else {
+                GlossaryEntry(source = source, target = target, note = note)
+            }
         }
     }
 

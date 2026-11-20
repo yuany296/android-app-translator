@@ -219,6 +219,35 @@ class OpenAiVisionClientTest {
     }
 
     @Test
+    fun parseTranslations_collectsPrevTFromIndexedObjects() {
+        // 跨页 prev（2026-11-19）：模型在同一条输出对象里可选返回上一页半句的 prev_t。
+        val parsed = client.parseTranslations(
+            completion(
+                "{\"translations\":[" +
+                    "{\"i\":0,\"t\":\"后半个分句\",\"prev_t\":\"前半个分句\"}," +
+                    "{\"i\":1,\"t\":\"完整句。\"}]}"
+            ),
+            listOf("뒤 반쪽.", "온전한 문장."),
+            requireExplicitIndex = true
+        )
+        assertFalse(parsed.parseFailed)
+        assertEquals(listOf("后半个分句", "完整句。"), parsed.values)
+        assertEquals(mapOf(0 to "前半个分句"), parsed.prevByIndex)
+    }
+
+    @Test
+    fun parseTranslations_prevTWithoutIndexAttachesToSingleInput() {
+        // 单句批次（无 i 序号）的 prev_t 挂到下标 0。
+        val parsed = client.parseTranslations(
+            completion("{\"translations\":[{\"t\":\"后半句\",\"prev_t\":\"前半句\"}]}"),
+            listOf("뒤 반쪽.")
+        )
+        assertFalse(parsed.parseFailed)
+        assertEquals("后半句", parsed.values[0])
+        assertEquals("前半句", parsed.prevByIndex[0])
+    }
+
+    @Test
     fun parseTranslations_handlesFencedJson() {
         val parsed = client.parseTranslations(
             completion("```json\n{\"translations\":[\"甲\",\"乙\"]}\n```"),

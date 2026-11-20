@@ -32,11 +32,20 @@ internal object MlKitSeamSplitter {
         if (lineBoxes.any { it.size < 4 }) return listOf(block)
         val textLines = block.text.lines()
         if (lineBoxes.size < 2 || textLines.size != lineBoxes.size) return listOf(block)
+        // 只在「落在两行之间空隙里」的缝上拆（2026-11-20 修 issue⑥）：
+        // 缝穿过某一个**行框内部**时，说明它切开的是同一行（截图分界恰好压在这行字上，
+        // 同一页的内容），拆出来的下半块仍然跨缝 → 归属层照样按 cross 整块认领 →
+        // 同一个气泡被拆成「主体 + 底部小段」两块，译文分成两段、字号还不同。
+        // 这种缝对本块不产生拆分，整块交给归属层（它会按 cross 处理，只出一份译文）。
+        val usableSeams = seams.filterNot { seam ->
+            lineBoxes.any { box -> seam > box[1] + SPLIT_EDGE_TOLERANCE_PX && seam < box[3] - SPLIT_EDGE_TOLERANCE_PX }
+        }
+        if (usableSeams.isEmpty()) return listOf(block)
         // 按「行中心落在第几个缝区间」分组；行本身跨缝时归到下方（与 reading order 一致）。
         val groups = linkedMapOf<Int, MutableList<Int>>()
         lineBoxes.forEachIndexed { index, box ->
             val centerY = (box[1] + box[3]) / 2f
-            val segment = seams.count { centerY >= it }
+            val segment = usableSeams.count { centerY >= it }
             groups.getOrPut(segment) { mutableListOf() }.add(index)
         }
         if (groups.size <= 1) return listOf(block)
@@ -53,4 +62,11 @@ internal object MlKitSeamSplitter {
             )
         }
     }
+
+    /**
+     * 「缝在行框内部」的容差（像素）：ML Kit 的行框是按字形收紧的，分界常常正好压在
+     * 行框的下边缘（截图像素与缩放取整都会差几个 px）。容差内的不算「穿过这一行」，
+     * 否则真正的行间拆分都会被误判成「同一行」而放弃拆分。
+     */
+    private const val SPLIT_EDGE_TOLERANCE_PX = 1.5f
 }

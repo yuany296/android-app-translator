@@ -265,4 +265,112 @@ class BubbleColorRulesTest {
         // 够亮但有色（浅蓝底）也不算
         assertTrue(!extractor.isNearWhitePixel(0xC8, 0xE0, 0xFF))
     }
+
+    // ------------------------------------------------------------------
+    // 彩色字让位守卫（2026-11-19）：旁白发光字（紫字 + 亮紫光晕）的外圈采样把
+    // 「光晕亮色」当背景，字行间露出的深色画面像素成了墨色主导桶，紫字被渲染成
+    // 黑字。主导桶中性而桶里有达标的彩色桶时，让位给彩色桶。
+    // ------------------------------------------------------------------
+
+    /** 造一桶：返回桶下标并把计数写进数组（[ranked] 按计数降序手工排好）。 */
+    private fun bucketOf(buckets: IntArray, r: Int, g: Int, b: Int, count: Int): Int {
+        val index = extractor.inkBucketIndex(r, g, b)
+        buckets[index] = count
+        return index
+    }
+
+    @Test
+    fun colouredGuard_letsPurpleGlyphWinOverDarkImagePixels() {
+        // 真机案例形态：主导桶 = 字行间的深色画面像素（中性），紫色字身/光晕分散在
+        // 多个量化桶里（渐变），每个桶计数都远小于主导桶但仍达标 → 让位给彩色。
+        val buckets = IntArray(INK_BUCKET_COUNT)
+        val dominant = bucketOf(buckets, 30, 20, 25, count = 1000) // 深色画面，chroma 10
+        val purpleA = bucketOf(buckets, 180, 120, 255, count = 260)
+        val purpleB = bucketOf(buckets, 150, 100, 235, count = 180)
+        val purpleC = bucketOf(buckets, 120, 80, 210, count = 120)
+        val ranked = listOf(dominant, purpleA, purpleB, purpleC)
+        // 采样背景 = 亮紫光晕（真机案例里外圈采到的是它）
+        val bgColor = (0xFF shl 24) or (220 shl 16) or (200 shl 8) or 255
+        val winner = extractor.resolveColouredInkSuspicion(ranked, dominant, buckets, bgColor)
+        assertTrue(
+            "紫色桶应让位获胜：$winner",
+            winner == purpleA || winner == purpleB || winner == purpleC
+        )
+    }
+
+    @Test
+    fun colouredGuard_keepsBlackTextOnWhiteBubble() {
+        // 黑字白泡：墨色里只有中性桶（灰抗锯齿边），没有达标的彩色桶 → 不干预。
+        val buckets = IntArray(INK_BUCKET_COUNT)
+        val dominant = bucketOf(buckets, 20, 20, 20, count = 1000)
+        val greyAa = bucketOf(buckets, 90, 90, 95, count = 200) // chroma 5
+        val tinyPurple = bucketOf(buckets, 180, 120, 255, count = 30) // 噪点级
+        val ranked = listOf(dominant, greyAa, tinyPurple)
+        val winner = extractor.resolveColouredInkSuspicion(ranked, dominant, buckets, 0xFFFFFFFF.toInt())
+        assertTrue("黑字不应被彩色噪点劫走", winner == null)
+    }
+
+    @Test
+    fun colouredGuard_skipsWhenDominantAlreadyColoured() {
+        // 主导桶本身已是彩色（正常彩色字）：守卫直接退出。
+        val buckets = IntArray(INK_BUCKET_COUNT)
+        val dominant = bucketOf(buckets, 180, 120, 255, count = 1000)
+        val dark = bucketOf(buckets, 30, 20, 25, count = 200)
+        val ranked = listOf(dominant, dark)
+        val winner = extractor.resolveColouredInkSuspicion(ranked, dominant, buckets, 0xFFFFFFFF.toInt())
+        assertTrue(winner == null)
+    }
+
+    // ------------------------------------------------------------------
+    // 字身核心色（2026-11-19，第五轮调参口径）：风格化文字的墨迹里，白边/光晕
+    // （近白）和抗锯齿混色（贴着背景）都比**字身填充**更靠近背景色 —— 五个真机
+    // 案例的众数全部失守。「离背景最远的彩色簇」稳定落在字身填充上。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun pickCoreInkColor_picksFarthestChromaticCluster() {
+        // 紫光晕暗底形态：白光晕是众数但无色度；紫色桶离暗背景最远 → 获胜。
+        val whiteGlow = (0xFF shl 24) or (254 shl 16) or (254 shl 8) or 254
+        val midPurple = (0xFF shl 24) or (138 shl 16) or (107 shl 8) or 221
+        val lightPurple = (0xFF shl 24) or (160 shl 16) or (130 shl 8) or 235
+        val darkBg = (0xFF shl 24) or (25 shl 16) or (19 shl 8) or 19
+        val winner = extractor.pickCoreInkColor(
+            candidates = listOf(whiteGlow to 562, midPurple to 30, lightPurple to 25),
+            bgColor = darkBg
+        )
+        assertTrue(
+            "应选中紫色字身（实际 ${winner?.let { "%06X".format(it and 0xFFFFFF) }}）",
+            winner == midPurple || winner == lightPurple
+        )
+    }
+
+    @Test
+    fun pickCoreInkColor_yellowBannerPicksGreenFillOverBlend() {
+        // 黄底绿字形态：绿-黄混色桶色度反而更高，但绿填充离黄底更远 → 获胜。
+        val blend = (0xFF shl 24) or (194 shl 16) or (226 shl 8) or 102
+        val greenFill = (0xFF shl 24) or (91 shl 16) or (200 shl 8) or 90
+        val yellowBg = (0xFF shl 24) or (254 shl 16) or (232 shl 8) or 134
+        assertEquals(
+            greenFill,
+            extractor.pickCoreInkColor(
+                candidates = listOf(blend to 253, greenFill to 40),
+                bgColor = yellowBg
+            )
+        )
+    }
+
+    @Test
+    fun pickCoreInkColor_blackTextHasNoChromaticCandidate() {
+        // 黑字白泡：抗锯齿灰边色度不足 → null，回退众数（保持黑字）。
+        val black = (0xFF shl 24) or (2 shl 16) or (2 shl 8) or 2
+        val greyAa = (0xFF shl 24) or (90 shl 16) or (90 shl 8) or 95
+        val whiteBg = 0xFFFFFFFF.toInt()
+        assertEquals(
+            null,
+            extractor.pickCoreInkColor(
+                candidates = listOf(black to 656, greyAa to 76),
+                bgColor = whiteBg
+            )
+        )
+    }
 }

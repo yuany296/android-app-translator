@@ -63,9 +63,9 @@ class TranslatePromptTest {
     @Test
     fun userPrompt_injectsOnlyGlossaryTermsPresentInThisBatch() {
         val glossary = listOf(
-            "케이지" to "笼子",
-            "레온" to "莱昂",
-            "미수" to "未遂"
+            GlossaryTerm("케이지", "笼子"),
+            GlossaryTerm("레온", "莱昂"),
+            GlossaryTerm("미수", "未遂")
         )
         val prompt = client.buildTranslatePrompt(
             texts = listOf("케이지라고요!!"),
@@ -82,7 +82,7 @@ class TranslatePromptTest {
 
     @Test
     fun userPrompt_matchesKoreanParticleVariantsWhenFilteringGlossary() {
-        val glossary = listOf("레오나르도" to "莱昂纳多")
+        val glossary = listOf(GlossaryTerm("레오나르도", "莱昂纳多"))
         val prompt = client.buildTranslatePrompt(
             texts = listOf("레오나르도는 웃었다"),
             sourceLanguageId = "ko",
@@ -94,7 +94,7 @@ class TranslatePromptTest {
 
     @Test
     fun userPrompt_doesNotInjectLatinTermInsideLongerWord() {
-        val glossary = listOf("king" to "国王")
+        val glossary = listOf(GlossaryTerm("king", "国王"))
         val prompt = client.buildTranslatePrompt(
             texts = listOf("kingdom"),
             sourceLanguageId = "en",
@@ -161,5 +161,206 @@ class TranslatePromptTest {
         val prompt = client.buildTranslateSystemPrompt("auto", "zh-cn")
         assertTrue(prompt.contains("Translate from the source language (auto-detected)"))
         assertFalse(prompt.contains("Translate from Simplified Chinese"))
+    }
+
+    // ---- 跨页上下文（2026-11-12）：H 标号块 ----
+
+    @Test
+    fun historyContextBlock_labelsLinesAndGuardsAgainstMixing() {
+        val history = listOf(
+            "지수는 대답하지 않았다 => 智秀没有回答",
+            "「다시 만나자」 => 「再见吧」"
+        )
+        val block = requireNotNull(client.buildHistoryContextBlock(history))
+        assertTrue(block.contains("[H1] 지수는 대답하지 않았다 => 智秀没有回答"))
+        assertTrue(block.contains("[H2] 「다시 만나자」 => 「再见吧」"))
+        // 三条防混用指令：不翻译、不照抄、H 不是输入序号。
+        assertTrue(block.contains("Do NOT translate these lines"))
+        assertTrue(block.contains("do NOT copy"))
+        assertTrue(block.contains("H labels are NOT input indices"))
+        // 空历史不注入。
+        assertTrue(client.buildHistoryContextBlock(emptyList()) == null)
+    }
+
+    @Test
+    fun userPrompt_placesHistoryBeforePageContextAndKeepsInputContract() {
+        val prompt = client.buildTranslatePrompt(
+            texts = listOf("새 줄"),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn",
+            pageContext = listOf("바로 앞 대사", "새 줄"),
+            historyContext = listOf("옛 줄 => 旧句")
+        )
+        val historyPos = prompt.indexOf("[H1]")
+        val pagePos = prompt.indexOf("[C1]")
+        assertTrue(historyPos in 0 until pagePos)
+        // 输出数量契约不受上下文影响：仍然只要 1 条。
+        assertTrue(prompt.contains("input length = 1"))
+    }
+
+    @Test
+    fun historyContextBlock_capsLinesAndMarksTruncation() {
+        val history = (1..120).map { "h$it => 行$it" }
+        val block = requireNotNull(client.buildHistoryContextBlock(history))
+        assertTrue(block.contains("earlier pages truncated"))
+        assertEquals(60, Regex("\\[H\\d+\\]").findAll(block).count())
+    }
+
+    // ---- 带图翻译（2026-11-12）：提示行 + 请求体形状 ----
+
+    @Test
+    fun userPrompt_mentionsAttachedImageWhenHasImage() {
+        val withImage = client.buildTranslatePrompt(
+            texts = listOf("안녕"),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn",
+            hasImage = true
+        )
+        assertTrue(withImage.contains("An image of this comic page is attached"))
+        assertTrue(withImage.contains("output contract is unchanged"))
+        // 无图时不出现，避免误导纯文本模型。
+        val withoutImage = client.buildTranslatePrompt(
+            texts = listOf("안녕"),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn"
+        )
+        assertFalse(withoutImage.contains("image of this comic page"))
+    }
+
+    @Test
+    fun textTranslateBody_attachesImageAsMixedContentArray() {
+        val body = client.buildTextTranslateBody(
+            model = "qwen-vl-max-latest",
+            systemPrompt = "sys",
+            prompt = "translate",
+            inputTextsJson = "[{\"i\":0,\"text\":\"안녕\"}]",
+            useJsonResponseFormat = true,
+            thinking = ThinkingMode.OMIT,
+            thinkingBudget = 1024,
+            providerId = "qwen",
+            pageImageDataUrl = "data:image/jpeg;base64,QUJD"
+        )
+        val userMessage = body.getJSONArray("messages").getJSONObject(1)
+        val content = userMessage.get("content")
+        assertTrue("user content should be a JSONArray when image attached", content is org.json.JSONArray)
+        content as org.json.JSONArray
+        assertEquals(2, content.length())
+        assertEquals("text", content.getJSONObject(0).getString("type"))
+        assertTrue(content.getJSONObject(0).getString("text").contains("INPUT_TEXTS_JSON="))
+        assertEquals("image_url", content.getJSONObject(1).getString("type"))
+        assertEquals(
+            "data:image/jpeg;base64,QUJD",
+            content.getJSONObject(1).getJSONObject("image_url").getString("url")
+        )
+    }
+
+    @Test
+    fun textTranslateBody_keepsPlainStringContentWithoutImage() {
+        val body = client.buildTextTranslateBody(
+            model = "gpt-4o-mini",
+            systemPrompt = "sys",
+            prompt = "translate",
+            inputTextsJson = "[{\"i\":0,\"text\":\"hi\"}]",
+            useJsonResponseFormat = true,
+            thinking = ThinkingMode.OMIT,
+            thinkingBudget = 1024,
+            providerId = "openai"
+        )
+        val userMessage = body.getJSONArray("messages").getJSONObject(1)
+        // 旧行为：无图时 user content 仍是纯字符串。
+        assertEquals(
+            "translate\nINPUT_TEXTS_JSON=[{\"i\":0,\"text\":\"hi\"}]",
+            userMessage.getString("content")
+        )
+    }
+
+    @Test
+    fun continuationPrompt_instructsWholeSentenceTranslationWithSplitBack() {
+        val prompt = client.buildTranslatePrompt(
+            texts = listOf("태양의 신전에서도, 언론에서도", "이 사제의 실종 경우를 모른다니."),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn",
+            continuationFlags = listOf(true, false)
+        )
+        // cont 行必须整句理解、按气泡拆回；cont 行不许补句末标点。
+        assertTrue(prompt.contains("\"cont\": true"))
+        assertTrue(prompt.contains("ONE sentence"))
+        assertTrue(prompt.contains("divide your translation back"))
+        assertTrue(prompt.contains("must NOT end with sentence-final punctuation"))
+        // 输出契约仍是一行一条，i 不变。
+        assertTrue(prompt.contains("exactly one output object per input"))
+    }
+
+    @Test
+    fun continuationPrompt_omittedWhenNoLineMarked() {
+        val prompt = client.buildTranslatePrompt(
+            texts = listOf("첫 문장.", "둘째 문장."),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn"
+        )
+        // 无 cont 标记时不注入连句指令（注意 prompt 本来就有 context 一词，不能查子串 cont）。
+        assertFalse(prompt.contains("\"cont\": true"))
+        assertFalse(prompt.contains("divide your translation back"))
+    }
+
+    @Test
+    fun indexedInputJson_carriesContOnlyForMarkedLines() {
+        val json = client.buildIndexedInputJson(
+            listOf("앞 반쪽,", "뒤 반쪽.", "온전한 문장."),
+            continuationFlags = listOf(true, false, false)
+        )
+        val array = org.json.JSONArray(json)
+        assertEquals(3, array.length())
+        assertEquals(0, array.getJSONObject(0).getInt("i"))
+        assertEquals(true, array.getJSONObject(0).getBoolean("cont"))
+        // 未标记的行不写 cont 字段，保持旧形态。
+        assertFalse(array.getJSONObject(1).has("cont"))
+        assertFalse(array.getJSONObject(2).has("cont"))
+    }
+
+    @Test
+    fun indexedInputJson_withoutFlags_staysBackwardCompatible() {
+        val json = client.buildIndexedInputJson(listOf("hi", "yo"))
+        val array = org.json.JSONArray(json)
+        assertEquals("{\"i\":0,\"text\":\"hi\"}", array.getJSONObject(0).toString())
+        assertEquals("{\"i\":1,\"text\":\"yo\"}", array.getJSONObject(1).toString())
+    }
+
+    @Test
+    fun prevLinePrompt_instructsWholeSentenceWithSplitBackAndPrevT() {
+        val prompt = client.buildTranslatePrompt(
+            texts = listOf("이 사제의 실종 경우를 모른다니."),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn",
+            hasPrevLine = true
+        )
+        // prev = 上一页末尾片段；整句翻，t 只回本行部分，prev 半句进可选 prev_t。
+        assertTrue(prompt.contains("\"prev\""))
+        assertTrue(prompt.contains("ONE sentence"))
+        assertTrue(prompt.contains("ONLY the part"))
+        assertTrue(prompt.contains("prev_t"))
+        assertTrue(prompt.contains("must never appear in \\\"t\\\"") || prompt.contains("never appear"))
+    }
+
+    @Test
+    fun prevLinePrompt_omittedWhenNoPrevAttached() {
+        val prompt = client.buildTranslatePrompt(
+            texts = listOf("온전한 문장."),
+            sourceLanguageId = "ko",
+            targetLanguageId = "zh-cn"
+        )
+        assertFalse(prompt.contains("prev_t"))
+    }
+
+    @Test
+    fun indexedInputJson_carriesPrevOnAttachedLineOnly() {
+        val json = client.buildIndexedInputJson(
+            listOf("이 사제의 실종 경우를 모른다니.", "다른 문장."),
+            prevIndexInChunk = 0,
+            prevText = "태양의 신전에서도, 언론에서도"
+        )
+        val array = org.json.JSONArray(json)
+        assertEquals("태양의 신전에서도, 언론에서도", array.getJSONObject(0).getString("prev"))
+        assertFalse(array.getJSONObject(1).has("prev"))
     }
 }

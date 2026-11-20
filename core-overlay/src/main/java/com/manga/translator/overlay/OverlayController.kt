@@ -424,7 +424,30 @@ val isNarration = isNarrationBubble(bubble)
 
             val densityScale = if (renderConfig.denseMode) denseFontScale else normalFontScale
             val verticalScale = if (useVerticalLayout) 1.08f else 1f
-            val baseTextSp = (computeFontSp(boxH) * densityScale * verticalScale).coerceIn(minFitSp, maxFitSp)
+            // 字号基线 = 原文**单行**字高（2026-11-11）。
+            //
+            // 以前直接拿内容框高当字高：多行气泡的内容框是 N 行高，一行短译文会被
+            // 放大成 N 行字高（用户：「文字的区域扩张得有点大」）。这里按原文行数
+            // 折回单行高；竖排固定 1 行（字号跟列宽/框高走，本轮不动）。
+            val sourceLines = if (useVerticalLayout) {
+                1
+            } else {
+                max(
+                    1,
+                    max(
+                        bubble.sourceLineCount,
+                        bubble.originalText.count { it == '\n' } + 1
+                    )
+                )
+            }
+            val lineBoxH = if (useVerticalLayout) boxH else (boxH / sourceLines).coerceAtLeast(1f)
+            val baseTextSp = (computeFontSp(lineBoxH) * densityScale * verticalScale)
+                .coerceIn(minFitSp, maxFitSp)
+            Log.d(
+                "RenderDebug",
+                "text_font bubble=${indexed.index} lines=$sourceLines boxH=$boxH " +
+                    "lineH=$lineBoxH sp=$baseTextSp align=${bubble.alignment}"
+            )
             val baseStrokeDp = if (renderConfig.denseMode) 1.0f else 1.5f
             state.baseTextSp = baseTextSp
             state.baseStrokeDp = baseStrokeDp
@@ -469,6 +492,12 @@ val tv = if (useVerticalLayout) {
                         com.manga.translator.translate.TextAlignment.RIGHT -> Gravity.END
                         else -> Gravity.CENTER_HORIZONTAL
                     }
+                    // 标点挤压（2026-11-19，与 DOM/PNG 链路同口径）：居中文本的全角
+                    // 标点按半宽渲染 —— 全角句号字身格整宽、字形只占左下角，按整格
+                    // 居中会把文字视觉推向一侧。字体不支持 halt 时静默回退整宽。
+                    if (state.alignment == com.manga.translator.translate.TextAlignment.CENTER) {
+                        fontFeatureSettings = HALT_FONT_FEATURE
+                    }
                     layoutDirection = View.LAYOUT_DIRECTION_LTR
                     textDirection = View.TEXT_DIRECTION_FIRST_STRONG_LTR
                     setPadding(dp(1), dp(1), dp(1), dp(1))
@@ -489,24 +518,79 @@ val tv = if (useVerticalLayout) {
             } else {
                 max(1, (boxH / dpF(12f)).toInt() + 1)
             }
-            val fitInput = "$normalizedTranslatedText|${boxW.toInt()}|${boxH.toInt()}|$baseMaxLines|${renderConfig.denseMode}|$isNarration"
+            // 拟合的**行数上限**跟原文行数走（2026-11-20）。
+            //
+            // 现场（用户截图）：`정화.` 一个词，译文「净化。」渲成「净 / 化。」；
+            // `너무 딱딱하게 / 그러지 마.` 两行，译文「别那么死板嘛。」渲成「别那么死 / 板嘛。」。
+            // 断行器没坏 —— 是**字号拟合**只保证「不溢出框」，允许的行数却由框高推算
+            // （常常 4~5 行）。于是「折成两行 + 字号更大」也"放得下"，算法就选了它：
+            // 中文比韩文宽，两个汉字的句子被多挤出一行，行变短、断点跟着乱。
+            //
+            // 只守不缩字的规矩是「缩太多就不守」：放开行数能拿到的字号 ×0.85 以上才守，
+            // 否则宁可多一行也别把字缩小（判据见 [BubbleLineLimit.keepsStrictLimit]）。
+            val strictMaxLines = BubbleLineLimit.preferredMaxLines(
+                sourceLines = sourceLines,
+                boxMaxLines = baseMaxLines,
+                vertical = useVerticalLayout
+            )
+            // 拟合宽度 = 视图宽度 − 左右内边距（2026-11-20，issue② 复发修）：StrokeTextView
+            // 带 dp(1)×2 内边距，拟合按全宽测量时，边界 case（真机「净化。」恰好差半个字）
+            // 拟合判「放得下」、真实视图却折行 —— 拟合必须在**渲染同款宽度**上做。
+            // 同理 fit 之后选中的行数（fit.maxLines）也要传给视图：视图的行数上限若还是
+            // baseMaxLines，内边距导致的意外折行不会被拦住。
+            val fitWidthPx = (boxW - 2 * dpF(1f)).toInt().coerceAtLeast(1)
+            val fitInput = "$normalizedTranslatedText|$fitWidthPx|${boxH.toInt()}|$strictMaxLines|${renderConfig.denseMode}|$isNarration"
             val fit = fitCache.getOrPut(fitInput) {
                 if (autoFit) {
-                    fitTextToBox(
-                        text = normalizedTranslatedText,
-                        templatePaint = tv.paint,
-                        widthPx = boxW.toInt().coerceAtLeast(1),
-                        heightPx = boxH.toInt().coerceAtLeast(1),
-                        maxLines = baseMaxLines,
-                        minSp = minFitSp,
-                        maxSp = baseTextSp.coerceAtMost(maxFitSp)
-                    )
+                    val loose = lazy {
+                        fitTextToBox(
+                            text = normalizedTranslatedText,
+                            templatePaint = tv.paint,
+                            widthPx = fitWidthPx,
+                            heightPx = boxH.toInt().coerceAtLeast(1),
+                            maxLines = baseMaxLines,
+                            minSp = minFitSp,
+                            maxSp = baseTextSp.coerceAtMost(maxFitSp)
+                        )
+                    }
+                    if (strictMaxLines >= baseMaxLines) {
+                        loose.value
+                    } else {
+                        val strict = fitTextToBox(
+                            text = normalizedTranslatedText,
+                            templatePaint = tv.paint,
+                            widthPx = fitWidthPx,
+                            heightPx = boxH.toInt().coerceAtLeast(1),
+                            maxLines = strictMaxLines,
+                            minSp = minFitSp,
+                            maxSp = baseTextSp.coerceAtMost(maxFitSp)
+                        )
+                        if (BubbleLineLimit.keepsStrictLimit(
+                                truncated = strict.truncated,
+                                strictSizeSp = strict.textSizeSp,
+                                looseSizeSp = loose.value.textSizeSp,
+                                shortText = BubbleLineLimit.isShortText(normalizedTranslatedText)
+                            )
+                        ) {
+                            strict
+                        } else {
+                            loose.value
+                        }
+                    }
                 } else {
-                    TextFitResult(baseTextSp, truncated = false, lineSpacingMultiplier = 1f)
+                    TextFitResult(baseTextSp, truncated = false, lineSpacingMultiplier = 1f, maxLines = baseMaxLines)
                 }
             }
+            Log.d(
+                "RenderDebug",
+                "fit bubble=${indexed.index} srcLines=$sourceLines strict=$strictMaxLines " +
+                    "boxMax=$baseMaxLines sp=${fit.textSizeSp} trunc=${fit.truncated} " +
+                    "box=${boxW.toInt()}x${boxH.toInt()} text=$normalizedTranslatedText"
+            )
             tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, fit.textSizeSp)
-            tv.maxLines = baseMaxLines
+            // 行数上限跟拟合走（2026-11-20）：strict 方案选中时视图也必须锁在 strictMaxLines，
+            // 否则内边距/字距的像素级误差会让视图多折一行（拟合认为单行、渲染成两行）。
+            tv.maxLines = fit.maxLines
             tv.setLineSpacing(0f, fit.lineSpacingMultiplier)
             state.fittedTextSp = fit.textSizeSp
             state.isTruncated = fit.truncated
@@ -517,8 +601,12 @@ val tv = if (useVerticalLayout) {
                 val rebalanced = rebalancedBubbleText(
                     text = normalizedTranslatedText,
                     paint = TextPaint(tv.paint),
-                    widthPx = boxW,
-                    lineSpacingMultiplier = fit.lineSpacingMultiplier
+                    // 与拟合/渲染同宽（视图宽度 − 左右内边距，见 fitWidthPx 注释）：
+                    // 重排按全宽断行会让首行超宽 2dp，真实视图里再被软换行。
+                    widthPx = boxW - 2 * dpF(1f),
+                    lineSpacingMultiplier = fit.lineSpacingMultiplier,
+                    // 原文逐行框（百分比）：有就按原文行宽比例重排，没有走贪心（不再拉平）。
+                    lineBoxes = bubble.lineBoxes
                 )
                 if (rebalanced != null) {
                     tv.text = rebalanced
@@ -1107,7 +1195,7 @@ private fun computeFontSp(boxHeightPx: Float): Float {
         maxSp: Float
     ): TextFitResult {
         if (text.isBlank()) {
-            return TextFitResult(maxSp, truncated = false, lineSpacingMultiplier = 1f)
+            return TextFitResult(maxSp, truncated = false, lineSpacingMultiplier = 1f, maxLines = maxLines)
         }
 
         val spacingCandidates = listOf(0.98f, 0.94f, 0.9f, 0.87f)
@@ -1153,19 +1241,24 @@ private fun computeFontSp(boxHeightPx: Float): Float {
             return TextFitResult(
                 textSizeSp = minSp.coerceIn(minSp, maxSp),
                 truncated = true,
-                lineSpacingMultiplier = spacingCandidates.last()
+                lineSpacingMultiplier = spacingCandidates.last(),
+                maxLines = maxLines
             )
         }
         return TextFitResult(
             textSizeSp = bestSize.coerceIn(minSp, maxSp),
             truncated = false,
-            lineSpacingMultiplier = bestSpacing
+            lineSpacingMultiplier = bestSpacing,
+            maxLines = maxLines
         )
     }
 
     /**
-     * 气泡译文重排（2026-10-14）：按 `paint` 当前字号（= 拟合结果）先数出**贪心行数**，
-     * 再用 [BalancedLineBreaker] 断成同样的行数（词边界 + 像素宽均衡 + 标点禁则）。
+     * 气泡译文重排（2026-10-14，2026-11-04 改口径）：按 `paint` 当前字号（= 拟合结果）
+     * 先数出**贪心行数**，再用 [BalancedLineBreaker] 断成同样的行数（词边界 + 标点禁则）。
+     *
+     * 2026-11-04：不再「按平均行宽拉平」—— 有原文逐行框就按原文行宽比例分配目标宽度，
+     * 没有就走贪心 + 末行孤字修正（用户：「排版太均匀，不好看」）。
      *
      * 行数不一致（重排后贪心行数变了）就不用 —— 行数变了高度就变、字号拟合失效。
      * 竖排/已含换行/单行/断不开返回 null，调用方保持贪心结果。
@@ -1174,7 +1267,8 @@ private fun computeFontSp(boxHeightPx: Float): Float {
         text: String,
         paint: TextPaint,
         widthPx: Float,
-        lineSpacingMultiplier: Float
+        lineSpacingMultiplier: Float,
+        lineBoxes: List<FloatArray>? = null
     ): String? {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || trimmed.indexOf('\n') >= 0 || widthPx <= 8f) return null
@@ -1191,7 +1285,8 @@ private fun computeFontSp(boxHeightPx: Float): Float {
             text = trimmed,
             lineCount = lineCount,
             maxWidthPx = width,
-            measure = measure
+            measure = measure,
+            lineWidthRatios = BalancedLineBreaker.lineWidthRatios(lineBoxes, lineCount)
         ) ?: return null
         val joined = rows.joinToString("\n")
         val greedy = BalancedLineBreaker.countGreedyLines(
@@ -1349,7 +1444,12 @@ private fun computeFontSp(boxHeightPx: Float): Float {
         }
 
         val contentRect = computeHorizontalTextRect(spec, layoutFill)
-        val drawX = contentRect.left
+        // 2026-11-11：布局是按**整框宽度**构建的（对齐由 StaticLayout 自己做），所以
+        // 绘制原点必须是框的左边，不能再用「文字实际宽度」算出来的 contentRect.left。
+        // 以前右对齐时 `drawX = right - 文字宽`，而布局里的行又右对齐到整框宽 →
+        // 实际右边缘被推到 `right + (框宽 - 文字宽)`，短句会直接飞出气泡/屏幕
+        // （真机夹具右组：文字被推到 x>1224，左对齐/居中不受影响）。
+        val drawX = spec.rect.left + dpF(1f)
         val drawY = contentRect.top
         canvas.save()
         canvas.translate(drawX, drawY)
@@ -2098,7 +2198,9 @@ private inner class ErasePatchLayerView(context: Context) : View(context) {
     private data class TextFitResult(
         val textSizeSp: Float,
         val truncated: Boolean,
-        val lineSpacingMultiplier: Float
+        val lineSpacingMultiplier: Float,
+        /** 拟合采用的行数上限（2026-11-20）：渲染视图必须锁在同一个行数上，见调用处。 */
+        val maxLines: Int = 1
     )
 
     private data class PreparedBubble(
@@ -2135,5 +2237,15 @@ private inner class ErasePatchLayerView(context: Context) : View(context) {
         const val STATUS_AUTO_HIDE_MS = 3_000L
     }
 }
+
+/**
+ * 居中文本的标点挤压（2026-11-19，三条渲染链路共用）：全角句号/逗号的字身格是
+ * 一整个字宽，但字形只占格子左下角 —— 居中排版按整格计算，视觉上文字被推向一侧
+ * （用户：「其实是有个句号，所以让本来居中的文字看起来不居中了」）。
+ * `halt` = 半宽标点变体（Source Han Sans / Noto Sans CJK 均支持，标准 CJK 排版做法）；
+ * 字体不支持时静默回退整宽。仅居中（horizontal）启用：左/右对齐的行尾标点不碍观瞻，
+ * 竖排走的是另一套（vert）特性，不在本口径内。
+ */
+const val HALT_FONT_FEATURE = "\"halt\" 1"
 
 

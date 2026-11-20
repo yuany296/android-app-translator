@@ -138,6 +138,48 @@ class SeamBubbleMergerTest {
     }
 
     @Test
+    fun tallMultiLineHalvesExceedingCrossLimitNeedSameContainer() {
+        // 2026-11-12（用户报「一个气泡被拆成两句」）：多行气泡跨缝，上半 2 行在本图、
+        // 下半整块在条带里，合并高度 480 > maxCrossHeight 400。
+        // 无容器证据：仍拒绝（防「整幅场景框误配」的旧事故不复发）→ 上半 owned、
+        // 下半 dropped_tail 还给下一张图。
+        val upper = SeamDetection(
+            bubble("다시 만나서\n행복해요").copy(sourceLineCount = 2),
+            SeamBox(300f, 900f, 700f, 1195f),
+            SeamBox(300f, 900f, 700f, 1195f)
+        )
+        val lower = SeamDetection(
+            bubble("미소 지었어요"),
+            SeamBox(300f, 1205f, 700f, 1380f),
+            SeamBox(300f, 1205f, 700f, 1380f)
+        )
+        val noContainer = plan(listOf(upper, lower))
+        assertEquals(0, noContainer.pairedBottomSeam)
+        assertTrue(noContainer.verdicts.contains("dropped_tail"))
+        assertTrue(noContainer.verdicts.contains("owned"))
+
+        // 同容器（regionId 相同 = 区域检测器认定同一气泡）：高度上限放大一倍，
+        // 两半合并成一句。
+        val sameRegion = plan(
+            listOf(withRegion(upper, "b7"), withRegion(lower, "b7"))
+        )
+        assertEquals(1, sameRegion.pairedBottomSeam)
+        val merged = sameRegion.owned.first { it.cross }
+        // 块内换行保留，块间用空格连接（mergeDetections 的既有口径）。
+        assertEquals("다시 만나서\n행복해요 미소 지었어요", merged.bubble.originalText)
+    }
+
+    /** 测试辅助：给检测块打上容器 id。 */
+    private fun withRegion(detection: SeamDetection, region: String): SeamDetection {
+        return SeamDetection(
+            bubble = detection.bubble.copy(regionId = region),
+            outer = detection.outer,
+            content = detection.content,
+            container = detection.container
+        )
+    }
+
+    @Test
     fun halvesWithoutHorizontalOverlapAreNotMerged() {
         val plan = plan(
             listOf(

@@ -77,6 +77,130 @@ object TextLayoutMetrics {
     }
 
     /**
+     * 原文**行距 ÷ 单行字高**（2026-11-20 用户「这个行距不是定值吧」）。
+     *
+     * 背景：渲染层的行距一直是写死的 CSS 常量（`.mt-bubble-content{line-height:1.48}`），
+     * 对每一页、每一条气泡都用同一个值。用户看出来了 —— 原文的行距/字高比例本来就
+     * 因作品、字号、行框高而不同，写死一个值必然「有的地方对、有的地方太挤/太松」。
+     *
+     * 口径：
+     * - 行距 = 相邻**行框中心**的纵向距离的中位数（用中心而不是顶边，行框高不等时不会漂）；
+     * - 字高 = [medianLineBoxDimPx]（同一批行框的行高中位数）；
+     * - 竖排取横向，方向反过来（从右往左）也没关系，取的是绝对距离。
+     *
+     * 为什么用「行框中位数」而不是「块框高 ÷ 行数」：块框含内边距与最后一行下方的
+     * 空白，两者都会被算进行距（见 [medianLineBoxDimPx] 的同款理由）。
+     *
+     * @return 比例（正常 1.1~1.9）；行框不足 2 个、字高量不到、结果离谱时返回 0f
+     *         = 调用方用渲染层默认值。
+     */
+    fun lineSpacingRatio(lineBoxes: List<FloatArray>, vertical: Boolean): Float {
+        val usable = lineBoxes.filter { it.size >= 4 }
+        if (usable.size < 2) return 0f
+        val centers = usable
+            .sortedBy { if (vertical) -it[2] else it[1] }
+            .map { if (vertical) (it[0] + it[2]) / 2f else (it[1] + it[3]) / 2f }
+        val pitches = (1 until centers.size)
+            .map { abs(centers[it] - centers[it - 1]) }
+            .filter { it > 1f }
+            .sorted()
+        if (pitches.isEmpty()) return 0f
+        val pitch = pitches[pitches.size / 2]
+        val ink = medianLineBoxDimPx(usable, vertical)
+        if (ink <= 1f) return 0f
+        val ratio = pitch / ink
+        // 离谱值一律当「没量到」：行框被辉光/贴边撑开、或两行其实是一行被切碎，
+        // 会算出 1.0 以下或 2.5 以上的数；宁可用默认行距，也不要排出一坨。
+        if (ratio < MIN_LINE_SPACING_RATIO || ratio > MAX_LINE_SPACING_RATIO) return 0f
+        return ratio
+    }
+
+    /** [lineSpacingRatio] 的可信区间（超出即视为测量失败）。 */
+    const val MIN_LINE_SPACING_RATIO = 1.02f
+    const val MAX_LINE_SPACING_RATIO = 2.30f
+
+    /**
+     * 横向 em 口径（2026-11-20 第十一轮，修「旁白译文还能再收紧一点」）：
+     * 行墨迹宽 ÷ 该行**全宽字元数** = 一个字元的排版宽度（em）。
+     *
+     * 为什么需要：字号基线用的「墨迹行高」是一行里**所有字形上下极端的跨度**，
+     * 韩文/假名的字形充满度低，跨度和 em 差得远（진투 泡实测：行墨迹跨 120px、
+     * 横向 em 只有 ~90px → 译文字号被系统性放大 1.35 倍，用户「还能再收紧一点」；
+     * 中文方块字充满度 ~0.9，没有这个问题）。全宽字元（韩文/汉字/假名/全角标点）
+     * 横向宽度均匀，这个口径对它们是稳的；拉丁/数字宽度差异大，会翻车，
+     * 所以全宽字元不占多数时返回 null（调用方保留高度口径）。
+     *
+     * @return em 像素；字元太少 / 全宽字元不占多数 / 结果离谱时返回 null。
+     */
+    fun emFromLineInkWidth(lineWidthPx: Float, lineText: String): Float? {
+        if (lineWidthPx < 8f) return null
+        var units = 0f
+        var fullWidth = 0
+        var visible = 0
+        for (ch in lineText) {
+            when (ch.code) {
+                in 0xAC00..0xD7A3, in 0x3400..0x9FFF, in 0xF900..0xFAFF,
+                in 0x3040..0x30FF, in 0x31F0..0x31FF,
+                in 0x3000..0x303F, in 0xFF01..0xFF60 -> {
+                    if (!ch.isWhitespace()) {
+                        fullWidth++
+                        visible++
+                    }
+                    units += 1f
+                }
+                0x20 -> units += 0.5f
+                else -> {
+                    if (!ch.isWhitespace()) visible++
+                    units += 0.5f
+                }
+            }
+        }
+        if (units < 2f || visible < 2) return null
+        if (visible > 0 && fullWidth.toFloat() < visible * 0.6f) return null
+        val em = lineWidthPx / units
+        return if (em in 4f..400f) em else null
+    }
+
+    /**
+     * 原文**没有换行符**（或换行数与行框数不等）时，按行框宽度比例把整段文字近似分到各行，
+     * 再逐行量 em（2026-11-20，用户「字号尽量和原图一样」）。
+     *
+     * 为什么需要：逐行 em 矫正的旧前提是「`originalText` 按 `\\n` 切出的行数 == 行框数」，
+     * 而 OCR 经常给多行框却不给换行（ML Kit 块内换行未必写进 text）。条件一不满足，
+     * 矫正整段跳过，字号只剩「行墨迹跨度」口径 —— 韩文跨度能到 1.3~1.4×em，译文因此
+     * 系统性偏大。**同页里带换行的气泡正常、不带偏大**，观感就是「字号很随机」。
+     *
+     * 分配是近似的（每行字符数 ∝ 行框宽），只在**没有更好信息**时兜底：
+     * 单行、字太少（< 行数×2）、宽度非法都返回空表，调用方保留高度口径。
+     * 调用方仍要求「估出的 em 必须小于高度口径」才采用（只收不放），量偏也只会偏保守。
+     */
+    fun estimateLineEmsByWidth(text: String, lineWidthsPx: List<Float>): List<Float> {
+        if (lineWidthsPx.size < 2) return emptyList()
+        val compact = text.filterNot { it == '\n' || it == '\r' }.trim()
+        if (compact.length < lineWidthsPx.size * 2) return emptyList()
+        val totalWidth = lineWidthsPx.sum()
+        if (!totalWidth.isFinite() || totalWidth <= 0f) return emptyList()
+        val ems = ArrayList<Float>(lineWidthsPx.size)
+        var consumed = 0
+        lineWidthsPx.forEachIndexed { index, width ->
+            val remainingLines = lineWidthsPx.size - index
+            val remainingChars = compact.length - consumed
+            if (remainingChars <= 0) return@forEachIndexed
+            val share = if (remainingLines <= 1) {
+                remainingChars
+            } else {
+                val byWidth = kotlin.math.round(compact.length * width / totalWidth).toInt()
+                byWidth.coerceIn(1, (remainingChars - (remainingLines - 1)).coerceAtLeast(1))
+            }
+            if (share <= 0) return@forEachIndexed
+            val chunk = compact.substring(consumed, (consumed + share).coerceAtMost(compact.length))
+            consumed += share
+            emFromLineInkWidth(width, chunk)?.let { ems += it }
+        }
+        return ems
+    }
+
+    /**
      * 统计视觉行数；空输入返回 1。
      *
      * ⚠️ 2026-10-14 修：**同一个块里的多行**以前被算成 1 行 —— 而 ML Kit 返回的是块级框，

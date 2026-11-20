@@ -150,6 +150,7 @@ import com.manga.translator.store.BrowserSearchEngine
 import com.manga.translator.store.BrowserSiteAdapter
 import com.manga.translator.store.BrowserSiteAdapterRegistry
 import com.manga.translator.store.BrowserUrlResolver
+import com.manga.translator.store.EraseEngine
 import com.manga.translator.store.FavoriteAddResult
 import com.manga.translator.store.OcrEngine
 import com.manga.translator.store.TranslateEngine
@@ -1368,7 +1369,8 @@ fun EmbeddedBrowserScreen(
     val addressFocusRequester = remember { FocusRequester() }
     // 默认搜索引擎（用户反馈 Google 在国内不可用）：默认必应，可切换。
     var searchEngine by remember { mutableStateOf(settingsRepository.getBrowserSearchEngine()) }
-    var inpaintClean by remember { mutableStateOf(settingsRepository.isBrowserInpaintCleanEnabled()) }
+    // 擦字引擎三档（2026-11-20，取代旧的「精细擦字」布尔开关）：快速贴片 / 精细擦字 / 模型擦字。
+    var eraseEngine by remember { mutableStateOf(settingsRepository.browserEraseEngine()) }
     // 覆盖层渲染（默认开）：译文画在 DOM 覆盖层上；关 = 旧的整图替换。
     var domOverlay by remember { mutableStateOf(settingsRepository.isBrowserDomOverlayEnabled()) }
     // 悬浮球组（2026-11-01）：网页文字球 + 漫画球共用一个位置；沿用旧版漫画球的位置记录。
@@ -2168,7 +2170,7 @@ fun EmbeddedBrowserScreen(
         webView.evaluateJavascript(installSiteConfigJs(adapter, rulesOn), null)
         Log.d(
             TAG,
-            "session_start token=$myToken mode=$mode inpaint_clean=$inpaintClean dom_overlay=$domOverlay " +
+            "session_start token=$myToken mode=$mode erase_engine=${eraseEngine.id} dom_overlay=$domOverlay " +
                 "adapter=${adapter.id} site_rules=$rulesOn " +
                 "browser_source=$browserSourceLanguage lang=$sourceLanguage " +
                 "page_lang=${pageLanguage?.languageId ?: "none"}"
@@ -3518,17 +3520,20 @@ fun EmbeddedBrowserScreen(
         BrowserSettingsSheet(
             adapter = matchedAdapter,
             rulesActive = siteRulesActive(matchedAdapter),
-            inpaintClean = inpaintClean,
-            onInpaintCleanChange = { enabled ->
-                inpaintClean = enabled
-                settingsRepository.setBrowserInpaintCleanEnabled(enabled)
-                // 已贴的成图是旧设置渲染的：全部丢掉，下次「翻译」按新设置重画。
+            eraseEngine = eraseEngine,
+            onPickEraseEngine = { picked ->
+                eraseEngine = picked
+                settingsRepository.setBrowserEraseEngine(picked)
+                // 已贴的成图是旧档位渲染的：全部丢掉，下次「翻译」按新档位重画。
                 clearRenderedOverlays()
                 stopSession(
-                    if (enabled) "已开启精细擦字（整页 inpaint），点「译」球重新翻译"
-                    else "已关闭精细擦字（逐块快速贴背景），点「译」球重新翻译"
+                    when (picked) {
+                        EraseEngine.FAST -> "已切到快速贴片（逐块贴背景），点「译」球重新翻译"
+                        EraseEngine.OPENCV -> "已切到精细擦字（整页 inpaint），点「译」球重新翻译"
+                        EraseEngine.AOT -> "已切到模型擦字（复杂背景走模型），点「译」球重新翻译"
+                    }
                 )
-                Log.d(TAG, "inpaint_clean_set enabled=$enabled")
+                Log.d(TAG, "erase_engine_set engine=${picked.id}")
             },
             domOverlay = domOverlay,
             onDomOverlayChange = { enabled ->
@@ -4500,13 +4505,39 @@ private suspend fun runTranslationSession(
                     if (current == null) return@withContext null
                     // 配对判定已在进入 withContext 之前算好（见上面的 `band_pair`）：
                     // 这里只做位图相关的活（补裁条带、预取下一张、编码贴片）。
+                    // prevBottomStrip 是被闭包捕获的可变 var，先落到局部 val 才能安全判空/回收。
+                    val cachedBottomStrip = prevBottomStrip
                     val topStripSource = if (!neighbour.contiguous) {
-                        prevBottomStrip?.recycle()
+                        cachedBottomStrip?.recycle()
                         null
-                    } else if (prevBottomStrip != null && prevBottomStripSrc == neighbourSrc) {
-                        prevBottomStrip
+                    } else if (cachedBottomStrip != null && prevBottomStripSrc == neighbourSrc) {
+                        // 宽度一致：直接复用（同一刀 snap 结果，两图坐标系共享）。
+                        if (!StripReusePolicy.needsRescale(cachedBottomStrip.width, current.width)) {
+                            cachedBottomStrip
+                        } else {
+                            // 宽度不同（2026-11-12「截页的移位」）：条带高度是按**上一张图宽**
+                            // 缩放的，直接拼会让 topH 不对应本图比例，盖板/贴片/接缝带整体
+                            // 平移。等比重缩放到本图宽度再复用。
+                            val scaled = android.graphics.Bitmap.createScaledBitmap(
+                                cachedBottomStrip,
+                                current.width,
+                                StripReusePolicy.scaledHeight(
+                                    cachedBottomStrip.width,
+                                    cachedBottomStrip.height,
+                                    current.width
+                                ),
+                                true
+                            )
+                            Log.w(
+                                TAG,
+                                "strip_reuse_rescale prev=${cachedBottomStrip.width}x${cachedBottomStrip.height} " +
+                                    "cur_w=${current.width} scaled=${scaled.width}x${scaled.height}"
+                            )
+                            cachedBottomStrip.recycle()
+                            scaled
+                        }
                     } else {
-                        prevBottomStrip?.recycle()
+                        cachedBottomStrip?.recycle()
                         val prev = prevImage?.let { fetchImageBitmap(it) }
                         val strip = prev?.let { cropBottomStrip(it, current.width) }
                         prev?.recycle()
@@ -4921,7 +4952,7 @@ private suspend fun runTranslationSession(
 // ---------------------------------------------------------------------------
 
 /** 弹层里能展开下拉的位置。用枚举而不是多个布尔量：同一时刻只允许开一个。 */
-private enum class BrowserSheetPicker { PROFILE, OCR_ENGINE }
+private enum class BrowserSheetPicker { PROFILE, OCR_ENGINE, ERASE_ENGINE }
 
 /**
  * 下拉项 / 值行用的短名。
@@ -5091,7 +5122,7 @@ private fun BrowserBottomLanguageBox(
 /**
  * 浏览器与翻译设置（画布 `10:133`）—— 网页态右上角齿轮点开的就是它。
  *
- * 顺序：站点适配（只读）→ 精细擦字 → 覆盖层渲染 → 翻译配置 → 识别引擎。
+ * 顺序：站点适配（只读）→ 擦字引擎（三档下拉）→ 覆盖层渲染 → 翻译配置 → 识别引擎。
  * 语言对已移到浏览器底栏常驻（2026-11-01 用户定稿），弹层里不再重复。
  *
  * 这里**全是设置**，一条操作都不留：2026-10-12 把最后一条操作「收藏当前页」
@@ -5107,8 +5138,8 @@ private fun BrowserBottomLanguageBox(
 private fun BrowserSettingsSheet(
     adapter: BrowserSiteAdapter,
     rulesActive: Boolean,
-    inpaintClean: Boolean,
-    onInpaintCleanChange: (Boolean) -> Unit,
+    eraseEngine: EraseEngine,
+    onPickEraseEngine: (EraseEngine) -> Unit,
     domOverlay: Boolean,
     onDomOverlayChange: (Boolean) -> Unit,
     webpageTextBusy: Boolean,
@@ -5226,16 +5257,28 @@ private fun BrowserSettingsSheet(
                 // 站点适配：只读 + 绿对勾。**不给开关**（2026-10-12 用户定：默认开启，用户不自己关）。
                 BrowserSheetStatusRow(title = "站点适配", subtitle = adapterSubtitle)
 
-                BrowserSheetSwitchRow(
-                    title = "精细擦字",
-                    // 开态副标题 = 用户 2026-10-14 定稿原文（逐字用，不润色）。
-                    subtitle = if (inpaintClean) {
-                        "可点击翻译直接切换原图。"
-                    } else {
-                        "只求快：纯色平涂 + 实底遮挡"
+                // 擦字引擎三档（2026-11-20）：点行开下拉，右侧显示当前档位。
+                // 保留副标题是为了告诉用户「这一档换来的是什么」，三档之间只差性能与观感，
+                // 光看名字（快速贴片 / 精细擦字 / 模型擦字）判断不了值不值。
+                BrowserSheetChoiceRow(
+                    title = "擦字引擎",
+                    subtitle = eraseEngine.hint,
+                    value = eraseEngine.label,
+                    expanded = picker == BrowserSheetPicker.ERASE_ENGINE,
+                    onToggle = {
+                        picker = if (picker == BrowserSheetPicker.ERASE_ENGINE) {
+                            null
+                        } else {
+                            BrowserSheetPicker.ERASE_ENGINE
+                        }
                     },
-                    checked = inpaintClean,
-                    onCheckedChange = onInpaintCleanChange
+                    onDismiss = { picker = null },
+                    options = EraseEngine.selectableEntries().map { engine ->
+                        engine.label to {
+                            onPickEraseEngine(engine)
+                            picker = null
+                        }
+                    }
                 )
 
                 BrowserSheetSwitchRow(
@@ -5368,6 +5411,77 @@ private fun BrowserSheetSwitchRow(
             onCheckedChange = onCheckedChange,
             modifier = Modifier.semantics { contentDescription = title }
         )
+    }
+}
+
+/**
+ * 选择行（擦字引擎）：左侧「标题 + 副标题」，右侧「当前值 + chevron」，点行开下拉。
+ *
+ * 为什么不直接用 [BrowserSheetValueRow]：那个只有「标签 + 值」，放不下「这一档换来什么」的
+ * 一行说明；擦字三档的差别全在取舍（速度 / 观感），没有副标题用户只能靠试。
+ * 视觉上与 [BrowserSheetSwitchRow] 同高（46），所以换掉开关时弹层长度不变。
+ */
+@Composable
+private fun BrowserSheetChoiceRow(
+    title: String,
+    subtitle: String,
+    value: String,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    onDismiss: () -> Unit,
+    options: List<Pair<String, () -> Unit>>
+) {
+    var anchorWidth by remember { mutableStateOf(0) }
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .onGloballyPositioned { anchorWidth = it.size.width }
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+                .clickable(onClick = onToggle),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            BrowserSheetTextGroup(title = title, subtitle = subtitle)
+            Row(
+                modifier = Modifier.padding(start = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = value,
+                    fontSize = 14.sp,
+                    color = MtColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Icon(
+                    imageVector = MtChevronRightIcon,
+                    contentDescription = null,
+                    tint = MtColors.TextTertiary,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+        MtDropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismiss,
+            anchorWidthPx = anchorWidth
+        ) {
+            options.forEach { (text, action) ->
+                MtDropdownItem(
+                    text = text,
+                    onClick = {
+                        // 先收菜单再执行：换档位会作废已渲染结果，菜单挂在上面会显得「点了没反应」。
+                        onDismiss()
+                        action()
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -6525,10 +6639,24 @@ private suspend fun WebView.extractPagePixels(image: ScannedImage, tag: String):
  */
 private fun cropStrip(bitmap: Bitmap, fromBottom: Boolean, targetWidth: Int, heightPx: Int = 0): Bitmap {
     // heightPx > 0 时用指定高度（跨缝重跑用更高的条带），否则沿用按图宽推出来的带宽。
-    val stripH = if (heightPx > 0) {
+    val requestedH = if (heightPx > 0) {
         heightPx.coerceIn(1, bitmap.height)
     } else {
         minOf(seamBandHeightPx(bitmap.width), bitmap.height / 4).coerceAtLeast(1)
+    }
+    // 2026-11-04：条带内边界是**人为**切线，先把它挪到最近的空白行再裁 ——
+    // 切在气泡中间时拼接图 OCR 会读到半截字（对齐 SmartStitch 的「不切过气泡」思路）。
+    // 两张图之间真实的接缝不动，仍由接缝逻辑处理。
+    // 2026-11-12（「截页的移位」排障）：snap 位移非零时记录 —— 排查「带位置跳变」
+    // 时，这一行直接回答「这刀挪了多少、往哪边挪」。
+    val stripH = snapStripHeight(bitmap, requestedH, fromBottom)
+    if (stripH != requestedH) {
+        Log.d(
+            TAG,
+            "strip_snap side=${if (fromBottom) "bottom" else "top"} " +
+                "req=$requestedH snapped=$stripH shift=${stripH - requestedH} " +
+                "img=${bitmap.width}x${bitmap.height}"
+        )
     }
     val y = (if (fromBottom) bitmap.height - stripH else 0).coerceIn(0, bitmap.height - stripH)
     val out = Bitmap.createBitmap(bitmap.width, stripH, Bitmap.Config.ARGB_8888)
@@ -6538,6 +6666,39 @@ private fun cropStrip(bitmap: Bitmap, fromBottom: Boolean, targetWidth: Int, hei
     val scaled = Bitmap.createScaledBitmap(out, targetWidth, scaledH, true)
     out.recycle()
     return scaled
+}
+
+/**
+ * 条带高度按「最近的空白行」修正（2026-11-04，见 [StripEdgeSnapper]）。
+ *
+ * - `fromBottom=false`（裁顶部条带）：内边界 = 条带底边 `y = stripH`；
+ * - `fromBottom=true`（裁底部条带）：内边界 = 条带顶边 `y = height - stripH`。
+ *
+ * 找不到空白行 / 位图异常时返回原高度（行为与改动前一致）。
+ */
+private fun snapStripHeight(bitmap: Bitmap, requestedH: Int, fromBottom: Boolean): Int {
+    if (bitmap.width <= 0 || bitmap.height <= 0) return requestedH
+    val maxShift = minOf(StripEdgeSnapper.MAX_SHIFT_PX, requestedH / 3).coerceAtLeast(8)
+    val targetEdge = if (fromBottom) bitmap.height - requestedH else requestedH
+    val firstRow = (targetEdge - maxShift).coerceIn(0, bitmap.height - 1)
+    val lastRow = (targetEdge + maxShift).coerceIn(0, bitmap.height - 1)
+    val rowCount = lastRow - firstRow + 1
+    if (rowCount <= 0) return requestedH
+    return runCatching {
+        val buffer = IntArray(bitmap.width * rowCount)
+        bitmap.getPixels(buffer, 0, bitmap.width, 0, firstRow, bitmap.width, rowCount)
+        val safeEdge = StripEdgeSnapper.snap(
+            pixels = buffer,
+            width = bitmap.width,
+            rowCount = rowCount,
+            firstRow = firstRow,
+            targetRow = targetEdge,
+            maxShift = maxShift
+        )
+        val minStrip = minOf(StripEdgeSnapper.MIN_STRIP_PX, bitmap.height)
+        val height = if (fromBottom) bitmap.height - safeEdge else safeEdge
+        height.coerceIn(minStrip, bitmap.height)
+    }.getOrDefault(requestedH)
 }
 
 private fun cropTopStrip(bitmap: Bitmap, targetWidth: Int, heightPx: Int = 0): Bitmap =

@@ -25,6 +25,13 @@ object BrowserSceneBuilder {
         val translatedText: String,
         /** 原文行数（断行 DP 的目标行数）。 */
         val sourceLineCount: Int,
+        /**
+         * 原文逐行**宽度**（百分比，按 top 排序；2026-11-04）。
+         *
+         * 渲染层用它分配译文每行的目标宽度，模仿原文的「短-长-中」形状；
+         * 没给（老宿主 / 拿不到逐行框）就走贪心 + 末行孤字修正。
+         */
+        val sourceLineWidths: FloatArray? = null,
         /** OCR 判定的排版方向（竖排漫画为 true）。 */
         val vertical: Boolean,
         val alignment: String,
@@ -42,6 +49,21 @@ object BrowserSceneBuilder {
         val needsStroke: Boolean = true,
         /** 原文字高 / 图高 ×100 —— 字号拟合的核心输入。 */
         val fontHeightPercent: Float,
+        /**
+         * 排版宽度上限（原图百分比宽）；0 = 不放宽（2026-11-20 用户口径）。
+         *
+         * 渲染层只在「按原字号×原文行数放不下」时才放宽，且只放宽到刚好够的那一档，
+         * 上限就是气泡框宽度。见 `mt-overlay-renderer.js::widenBubbleForSourceLines`。
+         */
+        val maxFitWidthPercent: Float = 0f,
+        /**
+         * 原文**行距 ÷ 单行字高**（无量纲乘数，2026-11-20 用户「这个行距不是定值吧」）。
+         *
+         * 0 = 没量到（单行气泡 / 行框缺失），渲染层退回默认 1.48。
+         * 有值时渲染层按它设 `--mt-line-height`，让每条气泡的行距跟自己的原文走，
+         * 而不是全书共用 `line-height:1.48` 一个常量。
+         */
+        val lineSpacingRatio: Float = 0f,
         /**
          * 文字四边形（8 个数 = 4 点 x,y 交替，相对原图百分比，0=左上/1=右上/2=右下/3=左下）。
          * 有值时渲染层直接拿它裁剪遮罩，斜排原文不会残留水平补丁。
@@ -140,6 +162,10 @@ object BrowserSceneBuilder {
         append(",\"original_text\":").append(quote(bubble.originalText))
         append(",\"translated_text\":").append(quote(bubble.translatedText))
         append(",\"source_line_count\":").append(bubble.sourceLineCount.coerceAtLeast(1))
+        // 只在有值时下发（老渲染层忽略未知字段，行为与改动前一致）。
+        if (bubble.sourceLineWidths != null) {
+            append(",\"source_line_widths\":").append(floatArrayJson(bubble.sourceLineWidths))
+        }
         append(",\"vertical\":").append(bubble.vertical)
         append(",\"alignment\":").append(quote(bubble.alignment))
         append(",\"bg_type\":").append(quote(bubble.bgType))
@@ -148,6 +174,11 @@ object BrowserSceneBuilder {
         append(",\"stroke_color\":").append(quote(bubble.strokeColorHex))
         append(",\"needs_stroke\":").append(bubble.needsStroke)
         append(",\"font_height_percent\":").append(num(bubble.fontHeightPercent))
+        append(",\"max_fit_width_percent\":").append(num(bubble.maxFitWidthPercent))
+        // 行距只在有值时下发（老渲染层忽略未知字段）。
+        if (bubble.lineSpacingRatio > 0f) {
+            append(",\"line_spacing_ratio\":").append(num(bubble.lineSpacingRatio))
+        }
         append(",\"polygon\":").append(pointArray(bubble.polygon?.takeIf { it.size == 8 }))
         append(",\"rotation_deg\":").append(bubble.rotationDeg?.let { num(it) } ?: "null")
         append(",\"fill_box\":").append(boxObject(bubble.fillBox))
@@ -181,6 +212,21 @@ object BrowserSceneBuilder {
             }
         }
     }
+
+    /**
+     * 原文逐行框（百分比 `[l,t,r,b]`）→ 各行宽度（按 top 排序，百分比）。
+     *
+     * 行数由调用方决定；本函数只负责「按行序取宽度」。拿不到/空返回 null。
+     */
+    fun sourceLineWidths(lineBoxes: List<FloatArray>?): FloatArray? {
+        if (lineBoxes == null) return null
+        val boxes = lineBoxes.filter { it.size >= 4 }.sortedBy { it[1] }
+        if (boxes.isEmpty()) return null
+        return FloatArray(boxes.size) { (boxes[it][2] - boxes[it][0]).coerceAtLeast(0.01f) }
+    }
+
+    private fun floatArrayJson(values: FloatArray): String =
+        values.joinToString(prefix = "[", postfix = "]", separator = ",") { num(it) }
 
     /** 扁平点数组（x,y 交替）→ `[{"x":..,"y":..}, ...]`；点数为奇数或缺省时输出 null。 */
     private fun pointArray(flat: List<Float>?): String {

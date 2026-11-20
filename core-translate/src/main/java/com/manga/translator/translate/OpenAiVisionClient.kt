@@ -172,14 +172,41 @@ class OpenAiVisionClient(
         targetLanguageId: String,
         enableThinking: Boolean,
         thinkingBudget: Int,
-        glossary: List<Pair<String, String>> = emptyList(),
+        glossary: List<GlossaryTerm> = emptyList(),
         /**
          * 整页台词（阅读顺序，含已经命中句子缓存、这次不翻的句子）。只作为上下文
          * 注入提示词，不参与逐条输出 —— 见 [buildTranslatePrompt]。
          */
-        pageContext: List<String> = emptyList()
+        pageContext: List<String> = emptyList(),
+        /**
+         * 跨页上下文（2026-11-12，参考 BallonsTranslator「+翻译历史」）：最近几页
+         * **已定稿**的台词行（`原文 => 译文`，时间正序）。只注入提示词，用于统一
+         * 人名、代词（他/她）与语气，不参与逐条输出 —— 见 [buildHistoryContextBlock]。
+         */
+        historyContext: List<String> = emptyList(),
+        /**
+         * 带图翻译（2026-11-12，参考 manga-image-translator chatgpt_2stage 的
+         * stage2_send_image）：当前页 JPEG data URL。**要求翻译模型支持视觉**；
+         * 服务端拒绝（模型不支持图/图太大）时自动去图重发一次（日志
+         * `translate_image_fallback`），之后的拆批/单句重试也不再带图。
+         */
+        pageImageDataUrl: String? = null,
+        /**
+         * 跨气泡连句标记（2026-11-19，与 [texts] 等长）：true = 该行话没说完、连着下一行。
+         * 只在云端分支消费；随每批文本一起被拆批/单句重试切分，见 [buildTranslatePrompt]。
+         */
+        continuationFlags: List<Boolean> = emptyList(),
+        /**
+         * 跨页连句（2026-11-19）：`(本批下标, 上一页末尾续接片段原文)`。该下标的输入
+         * 会带 `"prev"` 字段，提示模型与上一页末尾那半句合起来整句翻，见
+         * [buildTranslatePrompt]；模型返回的上一页半句译文从 [TextTranslationOutcome.prevTranslation] 带出。
+         */
+        prevLine: Pair<Int, String>? = null
     ): TextTranslationOutcome {
         if (texts.isEmpty()) return TextTranslationOutcome(emptyList(), emptyList())
+        val flags = List(texts.size) { index -> continuationFlags.getOrNull(index) == true }
+        // 跨页续句的模型返回（var：随重试更新，最后统一清理）。
+        var prevParsed: String? = null
         if (provider.trim().equals(BAIDU_PROVIDER_ID, ignoreCase = true)) {
             throw IOException("Baidu OCR only supports OCR recognition. Configure another translation provider.")
         }
@@ -199,16 +226,24 @@ class OpenAiVisionClient(
         val values = arrayOfNulls<String>(texts.size)
         // 「整批放弃」的下标：解析失败且拆批/换姿势都救不回来，不再进单句重试（避免第三次请求）。
         val exhausted = BooleanArray(texts.size)
+        // 带图翻译的当前图（var：图被拒后置空，本轮后续请求全部降级纯文本）。
+        var imageData: String? = pageImageDataUrl
 
-        fun requestChunk(chunk: List<String>, jsonFormat: Boolean): ApiResult {
+        fun requestChunk(
+            chunk: List<String>,
+            chunkFlags: List<Boolean>,
+            /** 跨页 prev 在本批内的相对下标与原文；本批不含该行时为 null。 */
+            chunkPrev: Pair<Int, String>?,
+            jsonFormat: Boolean
+        ): ApiResult {
             // 提示词按「本批实际内容」拼：术语表只注入这批真正出现的词条（2026-10-15），
             // 整表照抄会把指令稀释掉（用户反馈「插件效果更好」，其一是这一条）。
             if (glossary.isNotEmpty()) {
                 // 诊断「术语到底有没有进这次请求」：只看这几行即可区分
                 // 「没匹配上」和「注入了但模型没用」。
-                val relevantForLog = glossary.filter { (source, target) ->
-                    source.isNotBlank() && target.isNotBlank() &&
-                        chunk.any { GlossaryTermMatch.matchesSourceTerm(it, source) }
+                val relevantForLog = glossary.filter { term ->
+                    term.source.isNotBlank() && term.target.isNotBlank() &&
+                        chunk.any { GlossaryTermMatch.matchesSourceTerm(it, term.source) }
                 }
                 Log.d(
                     TAG,
@@ -224,13 +259,27 @@ class OpenAiVisionClient(
                 sourceLanguageId = sourceLanguageId,
                 targetLanguageId = targetLanguageId,
                 glossary = glossary,
-                pageContext = pageContext
+                pageContext = pageContext,
+                historyContext = historyContext,
+                continuationFlags = chunkFlags,
+                hasPrevLine = chunkPrev != null,
+                hasImage = imageData != null
             )
             // 2026-10-31：输入也带上序号。整页上下文块里有一份 [C1]..[Cn] 的页面序，
             // 如果 input 只是一串裸字符串，模型很容易把「上下文的前 N 行」当成本批输入
             // （真机事故：缓存命中一句后，本批缺 7 句，模型却翻了整页前 7 句，译文整体错一位）。
             // 把 i 直接写进输入，模型复制序号即可，不再需要自己数第几个。
-            val inputArray = buildIndexedInputJson(chunk)
+            val inputArray = buildIndexedInputJson(
+                chunk,
+                chunkFlags,
+                prevIndexInChunk = chunkPrev?.first ?: -1,
+                prevText = chunkPrev?.second
+            )
+            // 带图翻译的直接证据（2026-11-12）：这一行出现 = 本请求真的附了页面图像；
+            // 图被拒后去图重发时不会再出现（imageData 已置空）。
+            imageData?.let {
+                Log.d(TAG, "[$traceId] translate_image on base64_chars=${it.length}")
+            }
             return requestWithFallback(
                 endpoint = endpoint,
                 model = model,
@@ -248,7 +297,8 @@ class OpenAiVisionClient(
                     thinking = thinking,
                     thinkingBudget = normalizedThinkingBudget,
                     providerId = providerId,
-                    maxOutputTokens = maxOutputTokens
+                    maxOutputTokens = maxOutputTokens,
+                    pageImageDataUrl = imageData
                 )
             }
         }
@@ -264,8 +314,30 @@ class OpenAiVisionClient(
             val size = end - start
             if (size <= 0) return
             val chunk = texts.subList(start, end)
-            val first = requestChunk(chunk, jsonFormat = true)
+            val chunkFlags = flags.subList(start, end)
+            val chunkPrev = prevLine?.takeIf { (index, _) -> index in start until end }
+                ?.let { (index, text) -> (index - start) to text }
+            var first = requestChunk(chunk, chunkFlags, chunkPrev, jsonFormat = true)
             var parsed = parseTranslations(first.raw, chunk, requireExplicitIndex = true)
+            // 带图翻译兜底（2026-11-12）：图被服务端拒绝（模型不支持视觉/图超限，
+            // requestWithFallback 只重试瞬时错误，非瞬时直接失败）或带图响应解析失败时，
+            // 去掉图重发一次；置空 imageData 后本轮后续请求（拆批/单句重试）全部纯文本。
+            if (imageData != null && (!first.isSuccess || parsed.parseFailed)) {
+                Log.w(
+                    TAG,
+                    "[$traceId] translate_image_fallback count=$size http=${first.httpCode} " +
+                        "reason=${first.error?.take(80) ?: parsed.reason ?: "-"}"
+                )
+                imageData = null
+                val retry = runCatching { requestChunk(chunk, chunkFlags, chunkPrev, jsonFormat = true) }.getOrNull()
+                if (retry != null) {
+                    val retryParsed = parseTranslations(retry.raw, chunk, requireExplicitIndex = true)
+                    if (retry.isSuccess && !retryParsed.parseFailed) {
+                        first = retry
+                        parsed = retryParsed
+                    }
+                }
+            }
             // 诊断「原文和译文对不上」：indexed=false 说明模型没按输入序号回，
             // 纯数组已在上一步被拒；indexed=true 时再看 reason 是否有越界/重复。
             Log.d(
@@ -291,7 +363,7 @@ class OpenAiVisionClient(
             if (broken) {
                 // 单句（或拆到上限）：换 json_format=false 重发一次 —— 有的端点带 json_object
                 // 反而爱注水/被截断。
-                val retry = runCatching { requestChunk(chunk, jsonFormat = false) }.getOrNull()
+                val retry = runCatching { requestChunk(chunk, chunkFlags, chunkPrev, jsonFormat = false) }.getOrNull()
                 val retryParsed = retry?.let { parseTranslations(it.raw, chunk, requireExplicitIndex = true) }
                 val retryOk = retry != null && retryParsed != null &&
                     !retryParsed.parseFailed && retry.finishReason != FINISH_REASON_LENGTH
@@ -309,6 +381,10 @@ class OpenAiVisionClient(
                 }
             }
             chunk.forEachIndexed { index, _ -> values[start + index] = parsed.values[index] }
+            // 跨页 prev 半句：模型在同一条输出对象里可选返回 prev_t，最后一次成功解析为准。
+            if (chunkPrev != null) {
+                parsed.prevByIndex[chunkPrev.first]?.let { prevParsed = it }
+            }
         }
 
         translateRange(0, texts.size, 0)
@@ -316,16 +392,31 @@ class OpenAiVisionClient(
         // ---- 单句粒度重试：译文 == 原文（疑似没翻）的句子单独再发一次 ----
         // 判据与缓存层（`SentenceTranslationRepository.put` 的 skip_noop）同口径：
         // 译文等于原文视为「翻译未生效」，不入缓存、也不该就这样上屏。
+        // 拒答话术（「我无法翻译…」）同样视为未生效（2026-11-12）。
         fun unchanged(value: String?, source: String): Boolean {
             val text = value?.trim().orEmpty()
-            return text.isEmpty() || text == source.trim()
+            if (text.isEmpty() || text == source.trim()) return true
+            return TranslationCleanup.looksLikeRefusal(text)
+        }
+        val refusalSuspects = texts.indices.filter { index ->
+            values[index] != null && TranslationCleanup.looksLikeRefusal(values[index]!!)
+        }
+        if (refusalSuspects.isNotEmpty()) {
+            Log.w(
+                TAG,
+                "[$traceId] translate_refusal count=${refusalSuspects.size} " +
+                    "indices=${refusalSuspects.take(12).joinToString(",")}"
+            )
         }
         val suspects = texts.indices.filter { index ->
             !exhausted[index] && unchanged(values[index], texts[index])
         }
         if (suspects.isNotEmpty()) {
             val retryTexts = suspects.map { texts[it] }
-            val retried = runCatching { requestChunk(retryTexts, jsonFormat = true) }.getOrNull()
+            val retryFlags = suspects.map { flags[it] }
+            val retryPrev = prevLine?.takeIf { (index, _) -> index in suspects }
+                ?.let { (index, text) -> suspects.indexOf(index) to text }
+            val retried = runCatching { requestChunk(retryTexts, retryFlags, retryPrev, jsonFormat = true) }.getOrNull()
             val retriedParsed = retried?.let { parseTranslations(it.raw, retryTexts, requireExplicitIndex = true) }
             var applied = 0
             if (retriedParsed != null && !retriedParsed.parseFailed &&
@@ -348,11 +439,13 @@ class OpenAiVisionClient(
 
         // ---- 确定性术语修复：译文里还留着术语原文拼写的，就地换成术语译名 ----
         // 放在 finalFailed 之前：修好之后这句不再算「未生效」，也不会再触发下一次重试。
+        // TermRepair 只看 原文→译名 映射，备注不参与修复。
+        val glossaryPairs = glossary.map { it.source to it.target }
         var repairedCount = 0
         val repairedSamples = mutableListOf<String>()
         texts.indices.forEach { index ->
             val current = values[index] ?: texts[index]
-            val repaired = TermRepair.repairWithChanges(texts[index], current, glossary)
+            val repaired = TermRepair.repairWithChanges(texts[index], current, glossaryPairs)
             if (repaired.text != current) {
                 values[index] = repaired.text
                 repairedCount += 1
@@ -375,11 +468,11 @@ class OpenAiVisionClient(
         if (glossary.isNotEmpty()) {
             val misses = texts.indices.flatMap { index ->
                 val output = values[index] ?: texts[index]
-                glossary.filter { (source, target) ->
-                    source.isNotBlank() && target.isNotBlank() &&
-                        GlossaryTermMatch.matchesSourceTerm(texts[index], source) &&
-                        !output.contains(target, ignoreCase = true)
-                }.map { (source, target) -> "$source→$target" }
+                glossary.filter { term ->
+                    term.source.isNotBlank() && term.target.isNotBlank() &&
+                        GlossaryTermMatch.matchesSourceTerm(texts[index], term.source) &&
+                        !output.contains(term.target, ignoreCase = true)
+                }.map { term -> "${term.source}→${term.target}" }
             }.distinct()
             if (misses.isNotEmpty()) {
                 Log.d(
@@ -390,10 +483,34 @@ class OpenAiVisionClient(
             }
         }
 
-        val finalFailed = texts.indices.filter { unchanged(values[it], texts[it]) }.toList()
+        // ---- 译文清理（2026-11-12）：未配对括号/引号；重试后仍拒答的句子回原文 ----
+        // 放在 term_repair / glossary_miss 诊断之后、finalFailed 之前：
+        // 清理后的文本才是真正上屏/入缓存的文本，失败判定也按它算。
+        var cleanedCount = 0
+        val cleanedValues = values.mapIndexed { index, value ->
+            var text = value ?: texts[index]
+            val stripped = TranslationCleanup.stripUnpairedSymbols(text)
+            if (stripped != text) {
+                cleanedCount += 1
+                text = stripped
+            }
+            // 单句重试后仍是拒答话术：不能把「我无法翻译」贴上屏幕，回原文并计为失败。
+            if (TranslationCleanup.looksLikeRefusal(text)) texts[index] else text
+        }
+        if (cleanedCount > 0) {
+            Log.d(TAG, "[$traceId] translate_cleanup count=$cleanedCount")
+        }
+
+        val finalFailed = cleanedValues.indices.filter { unchanged(cleanedValues[it], texts[it]) }.toList()
+        // 跨页 prev 半句（2026-11-19）：与主译文同一套清理（去未配对符号/拒答丢弃），
+        // 失败就置空 —— 上游拿 null 时跳过缓存回写，不影响本页渲染。
+        val cleanedPrev = prevParsed
+            ?.let { TranslationCleanup.stripUnpairedSymbols(it).trim() }
+            ?.takeIf { it.isNotEmpty() && !TranslationCleanup.looksLikeRefusal(it) }
         return TextTranslationOutcome(
-            translations = values.mapIndexed { index, value -> value ?: texts[index] },
-            failedIndices = finalFailed
+            translations = cleanedValues,
+            failedIndices = finalFailed,
+            prevTranslation = cleanedPrev
         )
     }
 
@@ -404,14 +521,27 @@ class OpenAiVisionClient(
      * 裸数组没有「第几条」的视觉标记，模型会按上下文的前 N 行回译文，造成整批错位。
      * 序号写进输入后，模型只需复制 `i`；解析侧再用 `requireExplicitIndex` 兜底。
      */
-    internal fun buildIndexedInputJson(texts: List<String>): String {
+    internal fun buildIndexedInputJson(
+        texts: List<String>,
+        continuationFlags: List<Boolean> = emptyList(),
+        /** 跨页 prev：本批内相对下标（-1 = 无）；该行输入附 `"prev"` 字段。 */
+        prevIndexInChunk: Int = -1,
+        prevText: String? = null
+    ): String {
         val array = JSONArray()
         texts.forEachIndexed { index, text ->
-            array.put(
-                JSONObject()
-                    .put("i", index)
-                    .put("text", text)
-            )
+            val item = JSONObject()
+                .put("i", index)
+                .put("text", text)
+            // 跨气泡连句标记（2026-11-19）：只在命中时写入，普通行保持旧形态。
+            if (continuationFlags.getOrNull(index) == true) {
+                item.put("cont", true)
+            }
+            // 跨页连句（2026-11-19）：该行承接上一页末尾的半句，prev 是那半句原文。
+            if (index == prevIndexInChunk && !prevText.isNullOrBlank()) {
+                item.put("prev", prevText)
+            }
+            array.put(item)
         }
         return array.toString()
     }
@@ -1419,7 +1549,8 @@ class OpenAiVisionClient(
         return body
     }
 
-    private fun buildTextTranslateBody(
+    /** internal 供单测验证请求体形状（带图/不带图）。 */
+    internal fun buildTextTranslateBody(
         model: String,
         systemPrompt: String,
         prompt: String,
@@ -1428,8 +1559,26 @@ class OpenAiVisionClient(
         thinking: ThinkingMode,
         thinkingBudget: Int,
         providerId: String,
-        maxOutputTokens: Int = MAX_OUTPUT_TOKENS
+        maxOutputTokens: Int = MAX_OUTPUT_TOKENS,
+        pageImageDataUrl: String? = null
     ): JSONObject {
+        // 带图翻译（2026-11-12）：user content 变成 [text, image_url] 数组（与
+        // buildVisionBody 的构造一致）；无图时保持纯字符串，行为与旧版完全相同。
+        val userContent: Any = if (pageImageDataUrl != null) {
+            JSONArray()
+                .put(
+                    JSONObject()
+                        .put("type", "text")
+                        .put("text", "${prompt}\nINPUT_TEXTS_JSON=${inputTextsJson}")
+                )
+                .put(
+                    JSONObject()
+                        .put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", pageImageDataUrl))
+                )
+        } else {
+            "${prompt}\nINPUT_TEXTS_JSON=${inputTextsJson}"
+        }
         val body = JSONObject()
             .put("model", model)
             .put("temperature", 0)
@@ -1444,10 +1593,7 @@ class OpenAiVisionClient(
                     .put(
                         JSONObject()
                             .put("role", "user")
-                            .put(
-                                "content",
-                                "${prompt}\nINPUT_TEXTS_JSON=${inputTextsJson}"
-                            )
+                            .put("content", userContent)
                     )
             )
         ThinkingSupport.applyTo(body, thinking, thinkingBudget, maxOutputTokens, providerId)
@@ -1549,6 +1695,7 @@ class OpenAiVisionClient(
                 root.has("items") -> {
                     val items = root.optJSONArray("items") ?: JSONArray()
                     val out = MutableList(sourceTexts.size) { index -> sourceTexts[index] }
+                    val prevMap = HashMap<Int, String>()
                     for (i in 0 until items.length()) {
                         val item = items.optJSONObject(i) ?: continue
                         val index = item.optInt("i", item.optInt("index", item.optInt("id", -1)))
@@ -1556,9 +1703,11 @@ class OpenAiVisionClient(
                             val value = item.optString("t", "")
                                 .ifBlank { item.optString("text", out[index]) }
                             out[index] = value.ifBlank { out[index] }
+                            item.optString("prev_t", "").trim().takeIf { it.isNotEmpty() }
+                                ?.let { prevMap[index] = it }
                         }
                     }
-                    ParsedTranslations(out, parseFailed = false, reason = null, indexed = true)
+                    ParsedTranslations(out, parseFailed = false, reason = null, indexed = true, prevByIndex = prevMap)
                 }
                 else -> ParsedTranslations(
                     sourceTexts,
@@ -1596,6 +1745,7 @@ class OpenAiVisionClient(
     ): ParsedTranslations {
         val indexedValues = HashMap<Int, String>()
         val positionalValues = ArrayList<String>(arr.length())
+        val prevMap = HashMap<Int, String>()
         val seenIndices = HashSet<Int>()
         var sawIndex = false
         var sawOutOfRange = false
@@ -1611,6 +1761,15 @@ class OpenAiVisionClient(
                 item.optInt("i", item.optInt("index", item.optInt("id", -1)))
             } else {
                 -1
+            }
+            if (item is JSONObject) {
+                item.optString("prev_t", "").trim().takeIf { it.isNotEmpty() }?.let { prev ->
+                    // 序号合法时挂在对应输入下标；无序号的单句批次挂 0；其余没有归属，丢弃。
+                    when {
+                        index in sourceTexts.indices -> prevMap[index] = prev
+                        index < 0 && sourceTexts.size == 1 -> prevMap[0] = prev
+                    }
+                }
             }
             if (index in sourceTexts.indices) {
                 sawIndex = true
@@ -1636,7 +1795,7 @@ class OpenAiVisionClient(
             val out = MutableList(sourceTexts.size) { index ->
                 indexedValues[index] ?: sourceTexts[index]
             }
-            return ParsedTranslations(out, parseFailed = false, reason = null, indexed = true)
+            return ParsedTranslations(out, parseFailed = false, reason = null, indexed = true, prevByIndex = prevMap)
         }
         if (requireExplicitIndex && sourceTexts.size > 1) {
             return ParsedTranslations(
@@ -1657,7 +1816,8 @@ class OpenAiVisionClient(
         val out = MutableList(sourceTexts.size) { index ->
             positionalValues.getOrNull(index).orEmpty().ifBlank { sourceTexts[index] }
         }
-        return ParsedTranslations(out, parseFailed = false, reason = null)
+        // 纯数组（无序号、单句批次）：prev_t 已在循环里挂到下标 0，直接随结果带出。
+        return ParsedTranslations(out, parseFailed = false, reason = null, prevByIndex = prevMap)
     }
 
     private fun parseGroups(raw: String, blocks: List<TextBlock>): List<TextBlockGroup> {
@@ -2005,8 +2165,15 @@ class OpenAiVisionClient(
         texts: List<String>,
         sourceLanguageId: String,
         targetLanguageId: String,
-        glossary: List<Pair<String, String>> = emptyList(),
-        pageContext: List<String> = emptyList()
+        glossary: List<GlossaryTerm> = emptyList(),
+        pageContext: List<String> = emptyList(),
+        historyContext: List<String> = emptyList(),
+        /** 跨气泡连句标记（2026-11-19）：与 [texts] 等长，true = 该行话没说完、连着下一行。 */
+        continuationFlags: List<Boolean> = emptyList(),
+        /** 跨页连句（2026-11-19）：本批里有输入带 `"prev"` 字段时注入对应规则。 */
+        hasPrevLine: Boolean = false,
+        /** 带图翻译：提示模型「页面图已附带」。 */
+        hasImage: Boolean = false
     ): String {
         val targetName = languageDisplayName(targetLanguageId)
         val lines = mutableListOf(
@@ -2030,12 +2197,57 @@ class OpenAiVisionClient(
             "Onomatopoeia should be translated or transliterated naturally, not dropped.",
             "Do not include explanations."
         )
+        if (hasImage) {
+            // 带图翻译（2026-11-12）：图只是辅助理解的上下文，输出契约不变。
+            lines += listOf(
+                "An image of this comic page is attached. Use it to understand speakers " +
+                    "(gender for pronoun choice), scene, emotion, and sound effects.",
+                "The output contract is unchanged: return JSON only, one translation per input object."
+            )
+        }
+        // 跨气泡连句（2026-11-19）：漫画排版把一句话拆进两个气泡时，逐条独立翻译会
+        // 给前半句补句号、给后半句补凭空主语。cont 标记的行必须与下一行合起来翻，
+        // 再按气泡拆回各条译文；输出契约（每行一条、i 不变）不变。
+        if (continuationFlags.any { it }) {
+            lines += listOf(
+                "Some input objects carry \"cont\": true. That line is only part of a sentence " +
+                    "the comic split across two speech bubbles: the sentence continues into the " +
+                    "following input line(s) until the first line without \"cont\": true.",
+                "For each such run, read the lines together with their continuation as ONE " +
+                    "sentence and translate that whole sentence as a unit, then divide your " +
+                    "translation back across those lines so that joining them in input order " +
+                    "reads as one natural sentence.",
+                "A line marked \"cont\": true must NOT end with sentence-final punctuation " +
+                    "(。！？.!?) unless the source sentence truly ends there. " +
+                    "The output contract is unchanged: exactly one output object per input " +
+                    "object, each with its original \"i\"."
+            )
+        }
+        // 跨页连句（2026-11-19）：上一页末尾的半句随 "prev" 进来。整句翻完后，
+        // 本行只回自己的部分；prev 那半句的更好译文放可选 prev_t，供回写上一页缓存。
+        if (hasPrevLine) {
+            lines += listOf(
+                "An input object may carry a \"prev\" field: the source text of the line " +
+                    "immediately before that object, shown at the end of the PREVIOUS page. " +
+                    "Its sentence continues into the object's own \"text\".",
+                "For such an object, read \"prev\" and \"text\" together as ONE sentence and " +
+                    "translate that whole sentence as a unit. In \"t\" return ONLY the part " +
+                    "that belongs to \"text\"; the \"prev\" text itself must never appear in \"t\".",
+                "If you can also divide the part belonging to \"prev\", return it in the " +
+                    "optional field \"prev_t\" on the same output object; \"prev_t\" plus \"t\" " +
+                    "joined in order must read as one natural sentence. Omit \"prev_t\" if unsure.",
+                "The output contract is unchanged: exactly one output object per input object, " +
+                    "each with its original \"i\"."
+            )
+        }
+        // 跨页上下文（2026-11-12）放在当页上下文之前：先「前情」，再「本页」。
+        buildHistoryContextBlock(historyContext)?.let { lines += it }
         // 2026-10-18（用户选 A）：整页台词作为上下文。命中句子缓存的句子不在这批 input 里，
         // 但它们是理解代词/省略/语气的关键。只在本批比整页少时注入，避免重复占 token。
         buildPageContextBlock(pageContext, texts)?.let { lines += it }
-        val relevant = glossary.filter { (source, target) ->
-            val s = source.trim()
-            val t = target.trim()
+        val relevant = glossary.filter { term ->
+            val s = term.source.trim()
+            val t = term.target.trim()
             // 韩文术语常带助词（레오나르도가 / 레오나르도는），不能只用 contains。
             s.isNotEmpty() && t.isNotEmpty() && texts.any { GlossaryTermMatch.matchesSourceTerm(it, s) }
         }
@@ -2088,8 +2300,50 @@ class OpenAiVisionClient(
             append(
                 "Use this context to resolve pronouns, omitted subjects, speaker tone, " +
                     "honorifics, and continuity across nearby lines. Translate only " +
-                    "INPUT_TEXTS_JSON; do not translate the context lines, and do not merge " +
-                    "or split input lines. Context labels C1..Cn are NOT input indices."
+                    "INPUT_TEXTS_JSON; do not translate the context lines, and keep one " +
+                    "output object per input object (exception: lines marked cont share one " +
+                    "sentence as instructed above). Context labels C1..Cn are NOT input indices."
+            )
+        }
+    }
+
+    /**
+     * 跨页上下文块（2026-11-12，参考 BallonsTranslator「+翻译历史」）。
+     *
+     * 内容是最近几页**已定稿**的台词行（`原文 => 译文`，时间正序），让模型在翻新页时
+     * 保持人名、代词（他/她）、称呼与语气连贯 —— webtoon 连续阅读时这些信息经常
+     * 在上一屏。句子缓存命中的句子不重翻（既定译文是刻意行为），所以这个块只影响
+     * 缓存未命中的新句。
+     *
+     * 标号用 [H1]..[Hn]：与当页上下文的 C 标号、输入的 0..n-1 序号都长得不一样
+     * （沿用 2026-10-31 防错位经验），模型无法把三者互相「顺手」混用。
+     */
+    internal fun buildHistoryContextBlock(historyContext: List<String>): String? {
+        val normalized = historyContext
+            .map { it.trim().replace(Regex("\\s+"), " ") }
+            .filter { it.isNotEmpty() }
+        if (normalized.isEmpty()) return null
+        val shown = mutableListOf<String>()
+        var chars = 0
+        for (line in normalized) {
+            if (shown.size >= HISTORY_CONTEXT_BLOCK_MAX_LINES) break
+            if (chars + line.length > HISTORY_CONTEXT_BLOCK_MAX_CHARS) break
+            shown += line
+            chars += line.length
+        }
+        if (shown.isEmpty()) return null
+        val truncated = shown.size < normalized.size
+        return buildString {
+            append("The lines below are pages the reader already saw, in story order ")
+            append("(source => existing translation), context only:\n")
+            shown.forEachIndexed { index, line ->
+                append("[H").append(index + 1).append("] ").append(line).append('\n')
+            }
+            if (truncated) append("... (earlier pages truncated)\n")
+            append(
+                "Use them ONLY to keep names, pronouns, address forms, and tone consistent " +
+                    "with the story so far. Do NOT translate these lines, do NOT copy their " +
+                    "wording into the output, and H labels are NOT input indices."
             )
         }
     }
@@ -2105,15 +2359,28 @@ class OpenAiVisionClient(
         else -> "Simplified Chinese"
     }
 
-    internal fun buildGlossaryLine(glossary: List<Pair<String, String>>): String? {
+    internal fun buildGlossaryLine(glossary: List<GlossaryTerm>): String? {
         val normalized = glossary
-            .map { (source, target) -> source.trim() to target.trim() }
-            .filter { it.first.isNotEmpty() && it.second.isNotEmpty() }
+            .map { it.copy(source = it.source.trim(), target = it.target.trim(), note = it.note.trim()) }
+            .filter { it.source.isNotEmpty() && it.target.isNotEmpty() }
         if (normalized.isEmpty()) return null
+        // 备注（2026-11-12）：渲染成 `source=target (note)`。备注是给模型的提示
+        //（性别/称谓/用法），如 레오나르도=莱昂纳多 (女，称 莱小姐)。
         val mappings = normalized
-            .map { (source, target) -> "$source=$target" }
+            .map { term ->
+                if (term.note.isEmpty()) {
+                    "${term.source}=${term.target}"
+                } else {
+                    "${term.source}=${term.target} (${term.note})"
+                }
+            }
             .joinToString("; ")
-        return "Use the following glossary mappings strictly when the source terms appear: $mappings"
+        val base = "Use the following glossary mappings strictly when the source terms appear: $mappings"
+        return if (normalized.any { it.note.isNotEmpty() }) {
+            base + "\nA parenthesized note after a mapping may state gender, honorifics, or usage; respect it."
+        } else {
+            base
+        }
     }
 
     private fun buildGroupPrompt(blocks: List<TextBlock>): String {
@@ -2281,7 +2548,9 @@ class OpenAiVisionClient(
         /** 失败原因（供调用方打日志）：`no_json_candidate` / `missing_translations_key` / … */
         val reason: String? = null,
         /** 本次响应是否带了 `i` 序号（诊断「整批错位」时看这一位）。 */
-        val indexed: Boolean = false
+        val indexed: Boolean = false,
+        /** 跨页 prev（2026-11-19）：输入下标 → 模型可选返回的上一页半句译文 `prev_t`。 */
+        val prevByIndex: Map<Int, String> = emptyMap()
     )
 
     private data class BaiduAccessTokenCache(
@@ -2311,6 +2580,10 @@ private companion object {
         /** 整页上下文最多注入多少行/多少字符（2026-10-18，页面上下文）。 */
         const val MAX_CONTEXT_LINES = 80
         const val MAX_CONTEXT_CHARS = 6000
+
+        /** 跨页上下文块的防御性上限：查询侧（仓库）已按 2400 字符预算截断，这里兜底。 */
+        const val HISTORY_CONTEXT_BLOCK_MAX_LINES = 60
+        const val HISTORY_CONTEXT_BLOCK_MAX_CHARS = 6000
         /** 解析失败/截断时最多对半拆几层（2 层 = 最多 4 个子批）。 */
         const val MAX_SPLIT_DEPTH = 2
         /** OpenAI 兼容响应的截断标记（`choices[0].finish_reason`）。 */
@@ -2347,7 +2620,13 @@ private companion object {
  */
 data class TextTranslationOutcome(
     val translations: List<String>,
-    val failedIndices: List<Int>
+    val failedIndices: List<Int>,
+    /**
+     * 跨页连句（2026-11-19）：当本批输入带了 `"prev"`（上一页末尾的续接片段）时，
+     * 模型尽力拆出的「上一页那半句」译文。调用方拿它回写句子缓存，翻回上一页时
+     * 显示的是整句拆分后的连贯前半段；模型没给或不可用时为 null，不影响主链路。
+     */
+    val prevTranslation: String? = null
 )
 
 /**

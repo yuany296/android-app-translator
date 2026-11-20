@@ -10,7 +10,6 @@ import com.manga.translator.overlay.EraseStrategyPolicy
 import com.manga.translator.overlay.FloatingState
 import com.manga.translator.overlay.OverlayController
 import com.manga.translator.overlay.OverlayRenderConfig
-import com.manga.translator.overlay.WritableAreaRefiner
 import com.manga.translator.store.AppSettings
 import com.manga.translator.store.PageOverlayAdjustment
 import com.manga.translator.store.TranslationOriginContext
@@ -21,6 +20,7 @@ import com.manga.translator.translate.BubbleRegion
 import com.manga.translator.translate.BubbleRegionType
 import com.manga.translator.translate.NonTranslatableText
 import com.manga.translator.translate.OcrBlockMergeRules
+import com.manga.translator.translate.ReadingOrder
 import com.manga.translator.translate.TextBlock
 import com.manga.translator.translate.TranslationResult
 import kotlinx.coroutines.CoroutineDispatcher
@@ -39,7 +39,6 @@ class TranslateOrchestrator(
     private val overlayController: OverlayController,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) {
-    private val writableAreaRefiner = WritableAreaRefiner()
     private val bubbleFirstRegionPlanner = BubbleFirstRegionPlanner()
 
     /** 缓存查找 + 引擎分发（本地/百度/云端）+ 缓存回写，2026-09-28 抽出供浏览器链路复用。 */
@@ -77,7 +76,7 @@ class TranslateOrchestrator(
         onStageChanged?.invoke(FloatingState.TRANSLATING)
 
         // 截图内容随时间变化（状态栏时钟等），OCR 结果不做持久缓存，每次都重新识别。
-        val ocrResult = try {
+        val rawOcrResult = try {
             detectBubblesBubbleFirst(
                 bitmap = bitmap,
                 settings = settings,
@@ -90,11 +89,32 @@ class TranslateOrchestrator(
             throw err
         }
 
+        // 截页（2026-11-04）：屏幕上下边缘截断的气泡整块延后 —— 截屏没有完整原图可重切，
+        // 半句译文比「暂时保留原文」更糟；用户滚动后再点一次，那一帧完整了自然就翻。
+        val edgeSplit = EdgeCutBubbleFilter.filter(rawOcrResult.bubbles)
+        if (edgeSplit.deferred.isNotEmpty()) {
+            timer.mark(
+                "edge_defer",
+                "deferred=${edgeSplit.deferred.size} kept=${edgeSplit.kept.size} texts=" +
+                    edgeSplit.deferred.joinToString(separator = " ") {
+                        "[${it.originalText.replace('\n', ' ').take(12)}]"
+                    }
+            )
+        }
+        val edgeHint = edgeSplit.deferred.size.takeIf { it > 0 }?.let { count ->
+            "有 $count 个气泡被屏幕边缘截断，滚动后再点一次"
+        }
+        val ocrResult = if (edgeSplit.deferred.isEmpty()) {
+            rawOcrResult
+        } else {
+            rawOcrResult.copy(bubbles = edgeSplit.kept)
+        }
+
         if (ocrResult.bubbles.isEmpty()) {
             bitmap.recycle()
             overlayController.clearTranslationLayer()
-            timer.mark("render_done", "bubbles=0")
-            return RunOnceOutcome(hasOverlay = false, baselineHash = null, warningMessage = null)
+            timer.mark("render_done", "bubbles=0 deferred=${edgeSplit.deferred.size}")
+            return RunOnceOutcome(hasOverlay = false, baselineHash = null, warningMessage = edgeHint)
         }
 
         // 「读不出就别动」（2026-09-30 用户要求）：OCR 读不出可覆盖内容的区域（空 /
@@ -188,13 +208,17 @@ class TranslateOrchestrator(
         }
 
         val prep = prepDeferred.await()
+        // 翻译告警和「边缘截断」提示合在一起（Toast 只有一个位置）。
+        val finalWarning = listOfNotNull(warningMessage, edgeHint)
+            .joinToString("；")
+            .ifBlank { null }
         return renderAndBuildOutcome(
             mergedResult,
             baselineHash,
             timer,
             bitmap,
             pageHash,
-            warningMessage,
+            finalWarning,
             prep,
             cacheStats
         )
@@ -220,7 +244,7 @@ class TranslateOrchestrator(
             }
             regions.await() to blocks.await()
         }
-        timer.mark("bubble_region_stats", "detected=${bubbleRegions.size}")
+        timer.mark("bubble_region_stats", "detected=${bubbleRegions.size} blocks=${structureBlocks.size}")
         val separatedByWhitespace = buildWhitespaceSeparatorDetector(bitmap)
         // 合并判决诊断（2026-10-03）：把「接近但被拒」的出对汇总成一行，
         // 排查「两个气泡被并成一段 / 被拆开」时不必再从最终气泡数反推。
@@ -561,7 +585,11 @@ private data class VisualPrep(
         val eraseTargets = result.bubbles.filter { isWorthErasing(it) }
         timer.mark("erase_targets", eraseTargetsDiag(result.bubbles))
         result.bubbles.forEachIndexed { i, b -> timer.mark("erase_target", eraseTargetDetailDiag(i, b)) }
-        val needsCleanedImage = eraseTargets.any { !it.bgType.equals("solid", ignoreCase = true) }
+        // 擦字引擎档位与浏览器链路共用同一个设置（2026-11-20）；悬浮球本来就只擦非 solid，
+        // 所以这里的 includeSolid 语义恒为 false，只影响「要不要清理图 / 要不要模型」。
+        val eraseEngine = ServiceLocator.settingsRepository.browserEraseEngine()
+        val hasNarration = eraseTargets.any { !it.bgType.equals("solid", ignoreCase = true) }
+        val needsCleanedImage = eraseEngine.needsCleanedImage && hasNarration
         val cleanedImage = if (needsCleanedImage) {
             ServiceLocator.cleanedImageProcessor.buildCleanedImage(screenshotBitmap, eraseTargets, pageHash)
         } else {
@@ -569,21 +597,28 @@ private data class VisualPrep(
         }
         timer.mark(
             "cleaned_image",
-            if (cleanedImage != null) {
-                "built=${cleanedImage.width}x${cleanedImage.height}"
-            } else if (needsCleanedImage) {
-                "skipped=build_failed"
-            } else {
-                "skipped=all_solid"
+            when {
+                cleanedImage != null -> "built=${cleanedImage.width}x${cleanedImage.height}"
+                !eraseEngine.needsCleanedImage -> "skipped=engine:${eraseEngine.id}"
+                needsCleanedImage -> "skipped=build_failed"
+                else -> "skipped=all_solid"
             }
+        )
+        // 悬浮球链路不做浏览器那条「全纯色页跳过 OpenCV」的优化：它本来就只处理一张截图，
+        // 保持历史行为（OPENCV_WHEN_AVAILABLE）不动，只有用户主动切到快速贴片才降级。
+        val erasePolicy = eraseEngine.toEraseStrategyPolicy()
+        timer.mark(
+            "erase_mode",
+            "engine=${eraseEngine.id} policy=${erasePolicy.name} model=${eraseEngine.usesModel}"
         )
         val sourcePatches = ServiceLocator.eraseProcessor.erasePage(
             source = screenshotBitmap,
             bubbles = eraseTargets,
             pageHash = pageHash,
-            policy = EraseStrategyPolicy.OPENCV_WHEN_AVAILABLE,
+            policy = erasePolicy,
             onPerf = { tag, extra -> timer.mark(tag, extra) },
-            cleanedImage = cleanedImage
+            cleanedImage = cleanedImage,
+            modelEnabled = eraseEngine.usesModel
         )
         if (cleanedImage != null && !cleanedImage.isRecycled) {
             cleanedImage.recycle()
@@ -612,6 +647,12 @@ private data class VisualPrep(
             Log.d("RenderDebug", "bgType=${bubble.bgType}")
             index to renderRect
         }.toMap()
+        // 文字框 = 盖板框（2026-11-11，用户：「盖板没问题，有问题的是文字的区域」）。
+        //
+        // 以前文字框还要过一遍 `WritableAreaRefiner`：它会把过小的框按**中心**回撑到
+        // 原始尺寸的 58%/54%，左对齐句子的起点会跟着左边界一起左移；而盖板/擦字本来
+        // 就用原始内容框，两者不一致时文字看起来就偏了。
+        // 「按对齐方向锚定回撑」那条（方案 2）暂不做，这里先统一成同一个框。
         val bubbleContentRects = result.bubbles.mapIndexed { index, bubble ->
             val rawContentRect = bubbleToSourceRect(
                 bubble = bubble,
@@ -619,9 +660,8 @@ private data class VisualPrep(
                 sourceHeight = screenshotBitmap.height,
                 useContentRect = true
             )
-            val refinedSourceRect = writableAreaRefiner.refine(screenshotBitmap, rawContentRect, bubble.bgType)
-            val refinedRenderRect = mapSourceToRenderRect(
-                srcRect = refinedSourceRect,
+            val renderRect = mapSourceToRenderRect(
+                srcRect = rawContentRect,
                 sourceWidth = screenshotBitmap.width,
                 sourceHeight = screenshotBitmap.height,
                 renderWidth = viewportWidth,
@@ -629,9 +669,10 @@ private data class VisualPrep(
             )
             Log.d(
                 "RenderDebug",
-                "content_rect_refined bubble=$index bgType=${bubble.bgType} raw=$rawContentRect refined=$refinedSourceRect render=$refinedRenderRect"
+                "content_rect bubble=$index bgType=${bubble.bgType} align=${bubble.alignment} " +
+                    "lines=${bubble.sourceLineCount} raw=$rawContentRect render=$renderRect"
             )
-            index to refinedRenderRect
+            index to renderRect
         }.toMap()
         val erasePatches = sourcePatches.map { patch ->
             patch.copy(
@@ -846,7 +887,9 @@ private suspend fun groupLocalBlocks(
             grouped.getOrPut(root) { mutableListOf() }.add(block)
         }
         return grouped.values.map { members ->
-            members.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
+            // 2026-11-04：按视觉行读序，不再按 (top, left) —— 同一行里矮字的 top 更小，
+            // 会被排到更靠左的块前面（真机「더 늘겠지. 일만」）。
+            ReadingOrder.horizontalBlocks(members)
         }
     }
 
@@ -887,12 +930,11 @@ private suspend fun groupLocalBlocks(
         val widthPx = max(1f, rightPx - leftPx)
         val heightPx = max(1f, bottomPx - topPx)
         val originalText = if (verticalLayout) {
-            memberBlocks
-                .sortedWith(compareByDescending<TextBlock> { it.centerX() }.thenBy { it.top })
+            ReadingOrder.verticalBlocks(memberBlocks)
                 .joinToString(separator = "") { it.text.trim().replace("\n", "") }
         } else {
-            val sorted = memberBlocks.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
-            sorted.joinToString(separator = "\n") { it.text.trim() }
+            ReadingOrder.horizontalBlocks(memberBlocks)
+                .joinToString(separator = "\n") { it.text.trim() }
         }.trim()
         if (originalText.isBlank()) return null
         return Bubble(

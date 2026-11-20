@@ -89,6 +89,19 @@ data class Bubble(
 
 data class TranslationResult(val bubbles: List<Bubble>)
 
+/**
+ * 翻译提示词里的术语条目（2026-11-12 术语备注）。
+ *
+ * core-store 的 `GlossaryEntry` 不能直接引用（模块依赖方向），这里持有同构数据；
+ * [note] 是给模型的附加提示（性别/称谓/用法），如「女，称 莱小姐」——
+ * 韩/日原文省略主语时，中文的他/她、称谓靠它翻对。
+ */
+data class GlossaryTerm(
+    val source: String,
+    val target: String,
+    val note: String = ""
+)
+
 enum class BubbleRegionType {
     BUBBLE,
     OUTSIDE

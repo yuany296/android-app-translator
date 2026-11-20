@@ -7,8 +7,8 @@ class ActiveMergeTest {
     @Test
     fun mergeActiveEntries_mergesInActiveOrder() {
         val entries = mapOf(
-            "默认" to listOf("A" to "甲"),
-            "作品B" to listOf("C" to "丙")
+            "默认" to listOf(GlossaryEntry("A", "甲")),
+            "作品B" to listOf(GlossaryEntry("C", "丙"))
         )
         val merged = GlossaryRepository.mergeActiveEntries(entries, listOf("默认", "作品B"))
 
@@ -21,8 +21,8 @@ class ActiveMergeTest {
     @Test
     fun mergeActiveEntries_earlierCollectionWinsOnConflict() {
         val entries = mapOf(
-            "默认" to listOf("Eren" to "艾伦", "Levi" to "利威尔"),
-            "作品B" to listOf("Eren" to "艾连")
+            "默认" to listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
+            "作品B" to listOf(GlossaryEntry("Eren", "艾连"))
         )
         val merged = GlossaryRepository.mergeActiveEntries(entries, listOf("默认", "作品B"))
 
@@ -33,8 +33,8 @@ class ActiveMergeTest {
     @Test
     fun mergeActiveEntries_activeOrderDeterminesPriority() {
         val entries = mapOf(
-            "默认" to listOf("Eren" to "艾伦"),
-            "作品B" to listOf("Eren" to "艾连")
+            "默认" to listOf(GlossaryEntry("Eren", "艾伦")),
+            "作品B" to listOf(GlossaryEntry("Eren", "艾连"))
         )
         val merged = GlossaryRepository.mergeActiveEntries(entries, listOf("作品B", "默认"))
 
@@ -45,7 +45,7 @@ class ActiveMergeTest {
     @Test
     fun mergeActiveEntries_skipsBlankSources() {
         val entries = mapOf(
-            "默认" to listOf("" to "空", "B" to "乙")
+            "默认" to listOf(GlossaryEntry("", "空"), GlossaryEntry("B", "乙"))
         )
         val merged = GlossaryRepository.mergeActiveEntries(entries, listOf("默认"))
 
@@ -55,7 +55,7 @@ class ActiveMergeTest {
 
     @Test
     fun mergeActiveEntries_emptyActiveOrderReturnsEmpty() {
-        val entries = mapOf("默认" to listOf("A" to "甲"))
+        val entries = mapOf("默认" to listOf(GlossaryEntry("A", "甲")))
         assertEquals(0, GlossaryRepository.mergeActiveEntries(entries, emptyList()).size)
     }
 }

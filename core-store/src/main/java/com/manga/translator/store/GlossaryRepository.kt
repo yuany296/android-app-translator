@@ -6,7 +6,14 @@ import org.json.JSONObject
 
 data class GlossaryEntry(
     val source: String,
-    val target: String
+    val target: String,
+    /**
+     * 备注（2026-11-12 术语质量）：给翻译模型的附加提示，如「女」「男主，称 李君」。
+     * 韩/日原文常省略主语，中文的他/她、称谓靠备注才能翻对。
+     * 建议性字段：不参与 [GlossaryFingerprint]（改备注不作废句子缓存），也不参与
+     * 冲突判定（同原文不同译文才算冲突）。
+     */
+    val note: String = ""
 )
 
 data class GlossaryImportResult(
@@ -179,8 +186,9 @@ class GlossaryRepository(context: Context) {
                 val item = arr.optJSONObject(index) ?: continue
                 val source = item.optString("source", "").trim()
                 val target = item.optString("target", "").trim()
+                val note = item.optString("note", "").trim()
                 if (source.isNotEmpty()) {
-                    entries += GlossaryEntry(source = source, target = target)
+                    entries += GlossaryEntry(source = source, target = target, note = note)
                 }
             }
             return entries.sortedBy { it.source }
@@ -191,9 +199,10 @@ class GlossaryRepository(context: Context) {
         return getEntries(collection).firstOrNull { it.source == source.trim() }
     }
 
-    fun add(collection: String, source: String, target: String): Boolean {
+    fun add(collection: String, source: String, target: String, note: String = ""): Boolean {
         val trimmedSource = source.trim()
         val trimmedTarget = target.trim()
+        val trimmedNote = note.trim()
         if (trimmedSource.isEmpty() || trimmedTarget.isEmpty()) return false
         synchronized(lock) {
             val root = loadJson()
@@ -207,7 +216,9 @@ class GlossaryRepository(context: Context) {
                 }
             }
             if (arr.length() >= MAX_ENTRIES) return false
-            arr.put(JSONObject().put("source", trimmedSource).put("target", trimmedTarget))
+            val entry = JSONObject().put("source", trimmedSource).put("target", trimmedTarget)
+            if (trimmedNote.isNotEmpty()) entry.put("note", trimmedNote)
+            arr.put(entry)
             payload.put(KEY_ENTRIES, arr)
             bumpRevision(payload)
             collections.put(collection, payload)
@@ -217,7 +228,11 @@ class GlossaryRepository(context: Context) {
         }
     }
 
-    fun update(collection: String, source: String, target: String): Boolean {
+    /**
+     * 修改译文（可选同步改备注）。[note] 为 null 时保留原备注（行内只改译文的场景）；
+     * 传空串 = 清空备注。
+     */
+    fun update(collection: String, source: String, target: String, note: String? = null): Boolean {
         val trimmedSource = source.trim()
         val trimmedTarget = target.trim()
         if (trimmedSource.isEmpty() || trimmedTarget.isEmpty()) return false
@@ -231,6 +246,10 @@ class GlossaryRepository(context: Context) {
                 val item = arr.optJSONObject(index) ?: continue
                 if (item.optString("source", "").trim() == trimmedSource) {
                     item.put("target", trimmedTarget)
+                    if (note != null) {
+                        val trimmedNote = note.trim()
+                        if (trimmedNote.isEmpty()) item.remove("note") else item.put("note", trimmedNote)
+                    }
                     updated = true
                     break
                 }
@@ -297,12 +316,16 @@ class GlossaryRepository(context: Context) {
         synchronized(lock) {
             val entriesByCollection = actives.associateWith { collection ->
                 val arr = collectionEntries(collection)
-                val pairs = mutableListOf<Pair<String, String>>()
+                val entries = mutableListOf<GlossaryEntry>()
                 for (index in 0 until arr.length()) {
                     val item = arr.optJSONObject(index) ?: continue
-                    pairs += item.optString("source", "").trim() to item.optString("target", "").trim()
+                    entries += GlossaryEntry(
+                        source = item.optString("source", "").trim(),
+                        target = item.optString("target", "").trim(),
+                        note = item.optString("note", "").trim()
+                    )
                 }
-                pairs
+                entries
             }
             return mergeActiveEntries(entriesByCollection, actives)
         }
@@ -371,11 +394,12 @@ class GlossaryRepository(context: Context) {
             val copy = JSONArray()
             for (index in 0 until sourceArr.length()) {
                 val item = sourceArr.optJSONObject(index) ?: continue
-                copy.put(
-                    JSONObject()
-                        .put("source", item.optString("source", ""))
-                        .put("target", item.optString("target", ""))
-                )
+                val entryCopy = JSONObject()
+                    .put("source", item.optString("source", ""))
+                    .put("target", item.optString("target", ""))
+                val note = item.optString("note", "").trim()
+                if (note.isNotEmpty()) entryCopy.put("note", note)
+                copy.put(entryCopy)
             }
             collections.put(to, JSONObject().put(KEY_REVISION, 0).put(KEY_ENTRIES, copy))
             root.put(KEY_COLLECTIONS, collections)
@@ -399,27 +423,47 @@ class GlossaryRepository(context: Context) {
             val srcPayload = collections.optJSONObject(src) ?: return noop
             val dstPayload = collections.optJSONObject(dst) ?: return noop
 
-            val existing = linkedMapOf<String, String>()
+            val existing = linkedMapOf<String, GlossaryEntry>()
             val dstArr = dstPayload.optJSONArray(KEY_ENTRIES) ?: JSONArray()
             for (index in 0 until dstArr.length()) {
                 val item = dstArr.optJSONObject(index) ?: continue
                 val key = item.optString("source", "").trim()
-                if (key.isNotEmpty()) existing[key] = item.optString("target", "").trim()
+                if (key.isNotEmpty()) {
+                    existing[key] = GlossaryEntry(
+                        source = key,
+                        target = item.optString("target", "").trim(),
+                        note = item.optString("note", "").trim()
+                    )
+                }
             }
 
-            val incoming = mutableListOf<Pair<String, String>>()
+            val incoming = mutableListOf<GlossaryEntry>()
             val srcArr = srcPayload.optJSONArray(KEY_ENTRIES) ?: JSONArray()
             for (index in 0 until srcArr.length()) {
                 val item = srcArr.optJSONObject(index) ?: continue
                 val key = item.optString("source", "").trim()
                 if (key.isEmpty()) continue
-                incoming += key to item.optString("target", "").trim()
+                incoming += GlossaryEntry(
+                    source = key,
+                    target = item.optString("target", "").trim(),
+                    note = item.optString("note", "").trim()
+                )
             }
 
-            val merge = mergeIncoming(existing = existing, incoming = incoming, maxEntries = MAX_ENTRIES)
+            val merge = mergeIncoming(
+                existing = existing.mapValues { it.value.target },
+                incoming = incoming.map { it.source to it.target },
+                maxEntries = MAX_ENTRIES
+            )
             val merged = JSONArray()
             merge.merged.forEach { (source, target) ->
-                merged.put(JSONObject().put("source", source).put("target", target))
+                val entry = JSONObject().put("source", source).put("target", target)
+                // 备注跟随 skip 语义：目标表已有的条目保留目标表的备注；新增条目带并入方的备注。
+                val note = existing[source]?.note
+                    ?: incoming.firstOrNull { it.source == source }?.note
+                    ?: ""
+                if (note.isNotEmpty()) entry.put("note", note)
+                merged.put(entry)
             }
             dstPayload.put(KEY_ENTRIES, merged)
             if (merge.added > 0) bumpRevision(dstPayload)
@@ -480,22 +524,22 @@ class GlossaryRepository(context: Context) {
     fun importJson(collection: String, raw: String): GlossaryImportResult {
         val incoming = GlossaryTextImport.parseJson(raw)
             ?: return emptyImportResult(GlossaryImportFormat.JSON)
-        return importPairs(collection, incoming, GlossaryImportFormat.JSON)
+        return importEntries(collection, incoming, GlossaryImportFormat.JSON)
     }
 
     fun importMarkdown(collection: String, raw: String): GlossaryImportResult {
         val incoming = GlossaryTextImport.parseMarkdown(raw)
-        return importPairs(collection, incoming, GlossaryImportFormat.MARKDOWN)
+        return importEntries(collection, incoming, GlossaryImportFormat.MARKDOWN)
     }
 
     fun importCsv(collection: String, raw: String): GlossaryImportResult {
         val incoming = GlossaryCsv.parse(raw)
-        return importPairs(collection, incoming, GlossaryImportFormat.CSV)
+        return importEntries(collection, incoming, GlossaryImportFormat.CSV)
     }
 
-    private fun importPairs(
+    private fun importEntries(
         collection: String,
-        incoming: List<Pair<String, String>>,
+        incoming: List<GlossaryEntry>,
         format: GlossaryImportFormat
     ): GlossaryImportResult {
         if (incoming.isEmpty()) return emptyImportResult(format)
@@ -506,17 +550,34 @@ class GlossaryRepository(context: Context) {
             val targetPayload = collections.optJSONObject(collection) ?: freshCollection().also {
                 collections.put(collection, it)
             }
-            val existing = mutableMapOf<String, String>()
+            val existing = mutableMapOf<String, GlossaryEntry>()
             val entries = targetPayload.optJSONArray(KEY_ENTRIES) ?: JSONArray()
             for (index in 0 until entries.length()) {
                 val item = entries.optJSONObject(index) ?: continue
                 val src = item.optString("source", "").trim()
-                if (src.isNotEmpty()) existing[src] = item.optString("target", "").trim()
+                if (src.isNotEmpty()) {
+                    existing[src] = GlossaryEntry(
+                        source = src,
+                        target = item.optString("target", "").trim(),
+                        note = item.optString("note", "").trim()
+                    )
+                }
             }
-            val merge = mergeIncoming(existing = existing, incoming = incoming, maxEntries = MAX_ENTRIES)
+            val merge = mergeIncoming(
+                existing = existing.mapValues { it.value.target },
+                incoming = incoming.map { it.source to it.target },
+                maxEntries = MAX_ENTRIES
+            )
             val next = JSONArray()
             merge.merged.forEach { (source, target) ->
-                next.put(JSONObject().put("source", source).put("target", target))
+                val entry = JSONObject().put("source", source).put("target", target)
+                // 重复导入的原文以旧条目为准（skip 语义），备注同样保留旧值；
+                // 新增条目带备注（第三列 / note 字段）则写入。
+                val note = existing[source]?.note
+                    ?: incoming.firstOrNull { it.source == source && it.note.isNotEmpty() }?.note
+                    ?: ""
+                if (note.isNotEmpty()) entry.put("note", note)
+                next.put(entry)
             }
             targetPayload.put(KEY_ENTRIES, next)
             if (merge.added > 0) {
@@ -549,17 +610,24 @@ class GlossaryRepository(context: Context) {
         val root = JSONObject()
         val arr = JSONArray()
         getEntries(collection).forEach { entry ->
-            arr.put(JSONObject().put("source", entry.source).put("target", entry.target))
+            val item = JSONObject().put("source", entry.source).put("target", entry.target)
+            if (entry.note.isNotEmpty()) item.put("note", entry.note)
+            arr.put(item)
         }
         root.put("glossary", arr)
         return root.toString()
     }
 
     fun exportCsv(collection: String = DEFAULT_COLLECTION): String {
+        val entries = getEntries(collection)
+        val hasNotes = entries.any { it.note.isNotEmpty() }
         val sb = StringBuilder()
-        sb.appendLine("source,target")
-        getEntries(collection).forEach { entry ->
-            sb.appendLine("${GlossaryCsv.escape(entry.source)},${GlossaryCsv.escape(entry.target)}")
+        // 只有存在备注时才导出第三列（老文件两列格式保持不变，重导入语义一致）。
+        sb.appendLine(if (hasNotes) "source,target,note" else "source,target")
+        entries.forEach { entry ->
+            val cols = mutableListOf(GlossaryCsv.escape(entry.source), GlossaryCsv.escape(entry.target))
+            if (hasNotes) cols += GlossaryCsv.escape(entry.note)
+            sb.appendLine(cols.joinToString(","))
         }
         return sb.toString()
     }
@@ -645,16 +713,18 @@ class GlossaryRepository(context: Context) {
             return dataRows.all { it.size == width }
         }
 
-        fun parse(raw: String): List<Pair<String, String>> {
+        /** 第三列（可选）= 备注；前两列语义不变。 */
+        fun parse(raw: String): List<GlossaryEntry> {
             val rows = parseRows(raw)
             val dataRows = if (rows.isNotEmpty() && looksLikeHeader(rows[0])) rows.drop(1) else rows
-            val result = mutableListOf<Pair<String, String>>()
+            val result = mutableListOf<GlossaryEntry>()
             for (row in dataRows) {
                 if (row.size < 2) continue
                 val source = row[0].trim()
                 val target = row[1].trim()
+                val note = row.getOrNull(2)?.trim().orEmpty()
                 if (source.isNotEmpty() && target.isNotEmpty()) {
-                    result += source to target
+                    result += GlossaryEntry(source = source, target = target, note = note)
                 }
             }
             return result
@@ -771,17 +841,21 @@ class GlossaryRepository(context: Context) {
         }
 
         fun mergeActiveEntries(
-            entriesByCollection: Map<String, List<Pair<String, String>>>,
+            entriesByCollection: Map<String, List<GlossaryEntry>>,
             activeOrder: List<String>
         ): List<GlossaryEntry> {
             val seen = mutableSetOf<String>()
             val merged = mutableListOf<GlossaryEntry>()
             for (collection in activeOrder) {
-                entriesByCollection[collection].orEmpty().forEach { (source, target) ->
-                    val normalizedSource = source.trim()
-                    val normalizedTarget = target.trim()
+                entriesByCollection[collection].orEmpty().forEach { entry ->
+                    val normalizedSource = entry.source.trim()
+                    val normalizedTarget = entry.target.trim()
                     if (normalizedSource.isEmpty() || !seen.add(normalizedSource)) return@forEach
-                    merged += GlossaryEntry(source = normalizedSource, target = normalizedTarget)
+                    merged += GlossaryEntry(
+                        source = normalizedSource,
+                        target = normalizedTarget,
+                        note = entry.note.trim()
+                    )
                 }
             }
             return merged

@@ -580,6 +580,43 @@ class BubbleFirstRegionPlannerTest {
     }
 
     @Test
+    fun aLineHuggingTheSeamStaysOnItsOwnSide() {
+        // 2026-11-20 用户反馈「有时候甚至没有截断，只是底部紧贴边界」：
+        // 末行框底比字形多出几像素（2374..2424，中心 2399 在缝上方），旧实现按**底边**
+        // 判归属 → 判成「缝下方的另一段」→ 与上一行（2300..2350）跨缝、间隙 24 > 余量 18
+        // → 拆成两个气泡、两套字号。按**中心**判两者都在缝上方，正常合并。
+        planner.setSeamBoundary(2400f, 18f)
+        try {
+            val above = block(1, "…초상화에서", 100f, 2300f, 500f, 2350f)
+            val lastLine = block(2, "쉬고 있어.", 100f, 2374f, 480f, 2424f)
+            val routing = planner.route(emptyList(), listOf(above, lastLine), 600, 2688, null)
+            val groups = routing.outsideAssignments.map { it.blocks.size } +
+                routing.bubbleAssignments.map { it.blocks.size }
+            assertTrue("贴着缝的一行应与上一行合并（实际 $groups）", groups.any { it == 2 })
+        } finally {
+            planner.setSeamBoundary(0f, 0f)
+        }
+    }
+
+    @Test
+    fun unfinishedLineRightBelowTheSeamIsMergedBack() {
+        // 2026-11-20 用户截图「入团仪式 / 你打算去看吗？」：一个气泡的两行被 OCR 报成两块，
+        // 分处缝两侧且间隙超过余量 → 旧实现拆成两个气泡。上一句没以句末标点收尾、
+        // 下面那块是单行同字号同列的「尾巴」时，按 [SeamSplitLineTail] 兜底合并。
+        planner.setSeamBoundary(2400f, 18f)
+        try {
+            val upper = block(1, "혹시 입단식은", 100f, 2340f, 500f, 2392f)
+            val lower = block(2, "볼 생각 있어?", 100f, 2432f, 490f, 2484f)
+            val routing = planner.route(emptyList(), listOf(upper, lower), 600, 2688, null)
+            val groups = routing.outsideAssignments.map { it.blocks.size } +
+                routing.bubbleAssignments.map { it.blocks.size }
+            assertTrue("同一句被缝切开的两块应合并（实际 $groups）", groups.any { it == 2 })
+        } finally {
+            planner.setSeamBoundary(0f, 0f)
+        }
+    }
+
+    @Test
     fun blocksAcrossTheTopBandBoundaryAreNeverMerged() {
         // 2026-10-03 真机 `[32317270]`：拼接图上方 144px 是**上一张图**的条带，它里面的字与本图的字
         // 被并成一行（`방해됐단양이o를 하려면 죽거나`），随后整块被当成「上一张已画过」丢掉。

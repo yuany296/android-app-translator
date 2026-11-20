@@ -95,3 +95,7 @@ local.properties
 # ===== AI 工具产物 / 与工程无关的模板转储（2026-10-15 清理公开仓库时补）=====
 /.codex/
 /tpl-*.md
+
+# ===== 本地临时目录 =====
+.scratch/
+.opencode/

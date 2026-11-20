@@ -2726,3 +2726,291 @@ node app/src/test/js/mt-overlay-acceptance.test.js：223/223
 - 标记版每次查看时生成，不占持久存储；要长期保留需「保存到相册」。
 - 网页文字翻译（DOM 文本链路）没有页面位图，不会生成快照。
 - 单测：`core-store` 全量通过（含本功能新增 `PageSnapshotCodecTest` 6 条；`SentenceOriginBackfillTest > 已填满的条目不再动` 已按新的 `origins` 多来源语义补上「来源列表已存在」这个条件，恢复幂等）、`core-translate` 通过、`app` 通过；`:app:assembleDebug` 通过并安装到 emulator-5554。
+
+---
+
+## 2026-11-20 旁白译文偏左（网页链路）
+
+**现象**：用户「旁白偏左的」——bg=none / transparent 的旁白，译文整体比原文靠左一个字左右。
+
+**根因**：`app/src/main/assets/mt-overlay-renderer.js` 的 `createTextNode` 里，对「非 solid + 居中 + 非跨图固定字号」的内容层设了 `width:125%`，但只配了 `marginLeft:-12.5%`。`.mt-bubble` 是 `display:flex; flex-direction:column; align-items:center` —— 交叉轴居中按 **margin box** 计算，此时 margin box = 125% − 12.5% = 112.5%，居中后内容盒中心被拉左 `(125−100)/4 = 6.25%` 框宽。
+
+**实测证据**（headless Chrome，复刻 `.mt-bubble` 的 flex/padding/字号，400px 框）：
+
+- 现状：内容盒 `[-42.41, 434.70]`，中心 196.15；框内容区 `[28.16, 411.84]`，中心 220.00 → **偏左 23.85px**（≈ 一个字号 24px 的字）；
+- 两侧同值：内容盒 `[-18.55, 458.56]`，中心 220.01 → 偏移 **0.01px**。
+
+**修法**：`marginRight` 与 `marginLeft` 取同值，margin box 回到 100%，居中即对称；旁白仍向两侧各溢出 12.5%（原本的设计意图）。
+
+**影响面**：只命中 bg=none / transparent 且居中的旁白；solid 气泡、左/右对齐不进入该分支。Kotlin 截图链路（`OverlayController` + `StrokeTextView` 用 gravity 居中）没有这条 125% 分支，不受影响。
+
+**验证**：
+
+- `node app/src/test/js/mt-overlay-acceptance.test.js` → `ALL_OK 257/257`；新增 `narrationSlackIsSymmetric` 8 条（bg=none / transparent 必须 125% 且左右 margin 相等；solid 与 left 对齐必须不扩宽）。
+- `:app:assembleDebug` 通过；`adb install -r` 到 AN3GUT4A22006400 成功并已启动。
+- **待人工确认**：真机 KakaoPage 上旁白译文是否与原文居中对齐。
+
+---
+
+## 2026-11-20 字号与行数「和原图一样」（网页链路，字号口径定稿）
+
+**用户口径（两次当场纠偏，最终以此为准）**：
+
+1. 「无论是字号还是行数的话我想的是尽量和原图一样。」
+2. 「我感觉字高*1.08 是可以的。看上去和原字号是差不多了。现在这个字号有点小了。」
+
+**结论口径**：横排字号 = **原文单行字高 × 1.08**（净效果就是 1.08）；行数由**排版框宽 = 字形框宽**守住。
+
+### 1. 字号为什么忽大忽小
+
+| 口径 | 来源 | 实测比值（真机/模拟器） |
+| --- | --- | --- |
+| 高度口径 | OCR 行框高中位数 | 基准 |
+| em 口径 | 行墨迹宽 ÷ 字元数 | **1.20**（lang-ko 夹具）／**0.83**（진투 泡） |
+
+两个方向都出现 → 它是噪声、不是校准。当天上午让它「只收不放」修偏大，用户立刻反馈
+「现在感觉字号又变小了」；改成双向后夹具又小了 17%。**最终把它从字号决策里摘掉**，
+只保留 `em_pitch=40/41(approx)` 这种诊断日志。
+
+同时 `FONT_SAFETY` 0.96 → **1.0**：1.08 × 0.96 = 1.037，用户看到的「有点小」就来自这 4%。
+
+### 2. 行数为什么比原图少（真正的元凶是框宽）
+
+`resolveLayoutFitRect` 把排版框绕字形框中点**扩到气泡内壁**，模拟器实测：
+
+```
+glyph=542x268@(270,214)  →  fit=995x425@(43,135)      （1.84× / 1.59×）
+```
+
+译文于是按 995 折行：3 行变 2 行、单行 900+px，**整行戳出 542 宽的白色椭圆**（截图为证）。
+
+**修法**：`BubbleFitBoxPolicy.expandSymmetrically` 增加横向硬上限参数，只有横向封顶、
+纵向不限（行数只由宽度决定，多出来的高度只是让文字块居中）：
+
+- `LAYOUT_FIT_MAX_WIDTH_RATIO = 1.0f` → 排版框宽 = 字形框宽原样；
+- `BUBBLE_PADDING_X_EM` 0.34 → **0.15**（`OVERLAY_CSS` 同步 `padding:0.12em 0.15em`）：
+  框宽已经是原文文字范围，再挖 0.68 个字位等于白丢一格，3 行译文会因此多折成 4 行。
+
+### 3. 验证（emulator-5554，lang-ko 夹具，720×900）
+
+日志：`em_pitch=40/41(approx) |b0 lineH=41.0 lines=3 lb=3 mask=362x180 fit=362x242`
+（`fit` 宽 = `mask` 宽，不再横向扩张）。
+
+外观对照（原文 → 译文）：
+
+```
+케이지라고요!!        是牢笼啊!!
+접속종료를 하려면  →  要想结束连接,
+죽거나 돌아가거나     要么死,要么回去
+```
+
+3 行对 3 行，末行宽度与原文字齐，未超出椭圆。
+
+- `:app:testDebugUnitTest`（全量 `--rerun-tasks`）463 条 0 失败；
+- `node app/src/test/js/mt-overlay-acceptance.test.js` → `ALL_OK 257/257`；
+- 新增：`BubbleFitBoxPolicyTest.widthCapStopsTranslationFromWrappingWiderThanOriginal`、
+  `widthCapNeverShrinksBelowGlyph`。
+
+### 4. 遗留（下一轮）
+
+夹具第 2 个气泡（`약질들한테 걸리면…`）译文背后出现**黑色矩形**：白气泡画在黑页面上时，
+底色/盖板采样取到了黑。与字号无关，属底色采样问题。
+
+---
+
+## 2026-11-20 行距（用户「还是说这是行距的问题」——量完确认是行距）
+
+用户提供同页原文/译文两张裁图，逐像素量（纯 Python 解 PNG，气泡白区内测墨迹）：
+
+| 指标 | 原文（韩文） | 译文（改前） | 比值 |
+| --- | --- | --- | --- |
+| 单行墨迹高 | 33 px（归一化后 34.5） | 20.3 px | **59%（裁图尺度归一）/ 87%（模拟器同尺度）** |
+| 行距（相邻行顶差） | 47 px（归一化 49.2） | 26.5 px | **54% / 69%** |
+
+模拟器同尺度复核（mtA 原文 / mtB 译文，同一气泡）：墨高 67 → 58（0.87），
+**行距 105 → 72.5（0.69）**。→ 字号只差一成三，**行距差了近三成，是主因**。
+
+**根因**：`.mt-bubble-content` 把 `line-height` 写死成 **1.18**，而原文这一页实测
+行距/墨高 ≈ **1.57**。渲染层从来没有跟随原图行距，所有气泡都按 1.18 排。
+
+**修法**：`line-height` 1.18 → **1.48**（= 1.18 × 1.57/1.25，按实测比例折算），
+`probeLineCount` 的兜底乘数同步。字号口径不动（仍是原文单行字高 × 1.08）。
+
+**验证**（emulator-5554，ridibooks 韩漫页）：
+
+```
+译文「竟然不知道 / 这位祭司失 / 踪的经过。」  墨高 44，行距 71,71
+行距/墨高 = 1.61   （原文实测 1.57）
+```
+
+- `node app/src/test/js/mt-overlay-acceptance.test.js` → `ALL_OK 257/257`
+- APK 内 `assets/mt-overlay-renderer.js` 已确认是 `line-height:1.48`
+
+**附：关于「回退」** —— 仓库有 git，但 `HEAD = 4945b11 (2026-11-04)`，之后所有改动都
+未提交（`git status` 20+ 个文件 M）。所以 **不能用 `git checkout` 回退到今天之前**，
+会连同 11-04 之后的全部工作一起丢。今天动过的每个数值都有记录（本文档 + 当日记忆），
+要还原某一项是按记录改回一个常量，不是回滚整个文件。
+
+---
+
+## 2026-11-20 字号「×1.08」是死代码（用户「为什么机制这么复杂，不能直接用原字号吗」）
+
+### 根因（代码级，可单测复核）
+
+`mt-overlay-renderer.js::resolveFontSizeRange` 原文：
+
+```js
+var startSize = Math.min(originalH, FONT_ABS_MAX);   // = originalH
+...
+startSize = Math.min(startSize, originalH * FONT_ORIGINAL_SCALE);  // min(originalH, 1.08×originalH) ≡ originalH
+```
+
+而二分搜索的上界就是 `startSize`（`high = Math.max(startSize, FONT_ABS_MIN)`），
+所以**字号永远等于原字高，1.08 那 8% 从来没生效**。这就是用户反复说「字号还是小了」的直接原因。
+
+### 连带：行数守卫允许把字号砍到六折
+
+`LINE_KEEP_RATIO` / `BubbleLineLimit.STRICT_SIZE_KEEP_RATIO` 当天上午被降到 **0.60**
+（为了「行数和原图一样」）。含义是：为了让译文折成和原文一样的行数，字号可以降到放开方案的
+**60%**。用户看到的「字小」有相当一部分来自这里，而不是 1.08 本身。
+
+### 修法
+
+1. `resolveFontSizeRange`：起点改为 `originalH × FONT_ORIGINAL_SCALE`；`maxFont` 不许压到起点之下。
+2. `LINE_KEEP_RATIO` / `STRICT_SIZE_KEEP_RATIO`：0.60 → **0.90**（短译文同步 0.50 → 0.90）。
+   只有为守行数付出的字号代价 ≤10% 才让路，否则字号优先、允许差一行。
+3. 行高 1.18 → 1.48（上一节）。
+
+### 验证
+
+- JS 验收 `ALL_OK 257/257`（改写了 3 条钉住旧行为的断言：起点 70 → 75.6、门槛 0.60 → 0.90、
+  「守得住」用例阈值 46 → 62）。
+- `:core-overlay:testDebugUnitTest` 8 条通过（`keepsStrictLimit_whenChineseWiderThanKorean`
+  的两条 0.75/0.70 断言从 true 翻成 false —— 它们钉的正是「七折字号换一行」）。
+- 模拟器：`fit=441x298`、`lineH=82`（1280 图）→ 字号 = 82×1.08 = 88.6 图内像素；
+  实测译文墨高 44 CSS、行距 71（行距/墨高 = 1.61）。
+
+### 已知代价（用户需选）
+
+「字号优先」的直接后果：译文比原文长时**会多一行**。模拟器现场气泡
+「在太阳神/殿里也是，/在媒体上/也是，」= 4 行，而原文「태양의/신전에서도,/언론에서도」= 3 行。
+若更在乎行数，把门槛回调到 0.85 即可（代价是字号最多降 15%）。
+
+---
+
+## 2026-11-20 布局口径定稿（用户三点一线：对话泡按需放宽 / 旁白收紧 / 字号行数贴近原文）
+
+用户原话（按时间）：
+
+1. 「气泡里的宽度可以放宽一点，**只要不超过气泡框就行**，字号和行数最好接近原文，旁白就尽量收紧。」
+2. 「现在感觉字号可以了。感觉你现在的对话泡直接被放宽到气泡框了。但是**只有放不下的时候才进行放宽**。
+   如果原来的行数和字号是可以放下的话，就不需要放宽了。而且放宽也不能直接放宽到整个气泡框宽度，
+   而是**放宽到可以按照原来的行数可以放下**。」
+
+### 实现（关键：宽度决策从 Kotlin 移到渲染层）
+
+Kotlin 只有 StaticLayout（系统字体），最终排版是 WebView，字体不同会差一个字宽 ——
+所以「放不放得下」必须在渲染层用 canvas `measureText` 判断。
+
+- Kotlin（`WebtoonImageTranslator`）：`boxPercent` 回到**字形框原样**；新增
+  `FinalBubble.maxFitWidthPercent` = 气泡框宽（`confineToBubbleBox` 夹过，0 = 不放宽）。
+- `BrowserSceneBuilder`：JSON 增加 `max_fit_width_percent`。
+- JS `widenBubbleForSourceLines`：基线上「原字号 × 原文行数」放得下 → **一个像素都不放宽**；
+  放不下 → 在 `[字形框宽, 气泡框宽]` 上二分出**最小**可行宽度。日志 `MTWIDEN`。
+- JS `tightenNarrationLines`（旁白）：字号/框宽都不动，只把译文**均分**回原文行数
+  （`formatBalancedLines`，有原文逐行宽比例就按原图行形分配）。日志 `MTNARROW`。
+- `FIT_NONE_WIDTH_SLACK` 1.25 → 1.0（旁白收紧，不再向两侧溢出 12.5%）。
+
+### 验证（emulator-5554，ridibooks 韩漫页）
+
+```
+MTNARROW bubble=b0:text srcLines=3 wasLines=2 text=别说搏斗的痕迹，就|连 逃跑的痕迹都|没有。
+ink_tilt: ... mask=439x299 fit=593x299   （boxPercent 用 439，593 只作上限）
+```
+
+- 该气泡**没有** `MTWIDEN` 日志 = 按原字号原行数放得下，没有放宽（用户第 2 点的要求）。
+- 旁白从 2 行回到原文的 3 行。
+- `:app:testDebugUnitTest`（全量 `--rerun-tasks`）466 条 0 失败；JS 验收 259/259。
+
+### 遗留（已观察到，未修）
+
+旁白强制回到原文行数时，若译文明显比原文长，可能出现**单字成行**（现场：一条 5 行旁白被排成
+「等级高到让 / 我差点误 / 以为是巨型怪 / 物 / 的猎人啊。」——「物」独占一行）。
+需要加一道闸：均分后若某行字元数 < 2 就放弃强制行数，保持自然折行。
+
+---
+
+## 行距不再是定值（2026-11-20，用户「这个行距不是定值吧」）
+
+### 现象
+
+用户指着一条 4 行云朵旁白的截图说「这里的行距不对啊」，追问「这个行距不是定值吧」。
+
+### 根因
+
+`.mt-bubble-content{line-height:1.48}` 是**一个写死的 CSS 常量**。整本书、每一页、
+每一条气泡都同一个值 —— 用户看出来的是事实。原文的行距/字高比例本来就随作品和字号变。
+
+用真机日志自检（`mask` = 逐行框并集，`lineH` = 行框中位数，`pitch = (union − ink)/(n−1)`）：
+
+| 气泡 | 行数 | 字高 | 并集高 | 推算行距 | 行距/字高 |
+|---|---|---|---|---|---|
+| 云朵旁白 | 4 | 121 | 494 | 124.3 | **1.03** |
+| 对话泡 | 4 | 79 | 371 | 97.3 | **1.23** |
+| 对话泡 | 4 | 78 | 370 | 97.3 | **1.25** |
+| 旁白 3 行 | 3 | 78 | 273 | 97.5 | **1.25** |
+| 两行泡 | 2 | 89 | 207 | 118.0 | **1.33** |
+| 旁白 3 行 | 3 | 79 | 271 | 96.0 | **1.22** |
+
+定值 1.48 比这批实测（1.03~1.33）普遍松 ~18%，而且排版框高度是原文墨迹框那么高
+（`(n−1)·行距 + 字高`）—— 行距一松就顶出框，字号拟合再把字缩回去。
+所以「行距不对」和此前抱怨的「字号小了」是**同一个根因**：云朵那条 4 行泡实测字号只有
+应有值的 76%。
+
+### 改法（逐气泡跟原文）
+
+1. `TextLayoutMetrics.lineSpacingRatio(lineBoxes, vertical)`：行距 = 相邻行框**中心**纵向
+   距离的中位数（行框高不等时不漂），字高 = `medianLineBoxDimPx`；
+   区间 `[1.02, 2.30]` 外一律当没量到（行框被辉光撑开 / 一行被切碎都会算出离谱值）。
+2. `FinalBubble.lineSpacingRatio` → `SceneBubble.lineSpacingRatio` → JSON
+   `"line_spacing_ratio"`（0 不下发）。诊断日志 `lsr=1.39`。
+3. 渲染层 `resolveSourceLineHeight(ratio)` 直接当 CSS 乘数用（纯函数、已单测）：
+   字号 F = 1.08×原文字高，CSS 行距 = F×乘数，要让「译文行距/原文字高」= 1.08×原文比例
+   ⇒ 乘数 = 原文比例。没量到退回 1.25（上表实测中位数）。
+   通过 `--mt-line-height` 自定义属性下发 —— 字号拟合的**探针会复制它**（inline style
+   复制不了），否则探针按默认行距判溢出、拟合出的字号放进去就溢出。
+4. `probeLineCount` / `renderedContentLines` 的兜底折算从写死的 `×1.48` 改成读节点自己的乘数。
+
+### 顺带修掉的死代码
+
+`FinalBubble.maxFitWidthPercent` 算了却**从来没人读**（全仓只有写、没有读）→ 场景 JSON 里
+永远是 0 → 上一轮的「按需放宽」在真机上等于没开。现在在 `buildScene` 里随气泡下发。
+
+### 验证
+
+```
+ink_tilt: ... lsr=1.39 em_pitch=57/70(approx) |b0 lineH=70.0 lines=3 ...
+ink_tilt: ... lsr=1.36 ...   lsr=1.41 ...   lsr=1.37 ...   lsr=1.38 ...
+```
+
+逐气泡各不相同（不再是常量），且与上表推算口径一致。
+
+真机截图逐像素量（`logs/png-lines.js`，纯 node 解 PNG，无第三方库）：
+
+```
+入团仪式吗？   行距 78 / 墨高 55 = 1.42
+是的。我很好奇  行距 64 / 墨高 43 = 1.49
+竟然连神圣都能用 3 行，行距 81,77 / 墨高 56 = 1.45
+```
+
+渲染端「行距/墨高」比宿主「行距/字高」系统性大 ~7%，是渲染字体（Noto Sans SC）墨迹
+相对 em 更小的固有差，不是行距参数错。
+
+测试：`:core-translate:testDebugUnitTest` 新增 `TextLayoutMetricsLineSpacingTest` 6 条全过；
+JS 验收 `ALL_OK 268/268`（新增 4 条行距用例）。
+
+### 观察（未定性）
+
+翻译流式上屏期间截图，能看到同一气泡两层文字短暂重影（旧译文 + 新译文，差一个字）。
+`sentenceRepo` 里那条译文本身**没有**重复（已导出 `mt_sentence_translation.json` 核对），
+判断是 `.mt-stream-enter` 淡入期间新旧层共存，属瞬时态，待复现确认。

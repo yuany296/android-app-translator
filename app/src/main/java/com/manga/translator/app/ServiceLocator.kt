@@ -9,6 +9,7 @@ import com.manga.translator.capture.ScreenCaptureController
 import com.manga.translator.overlay.OverlayController
 import com.manga.translator.overlay.erase.CleanedImageProcessor
 import com.manga.translator.overlay.erase.TieredEraseProcessor
+import com.manga.translator.overlay.erase.model.AotInpaintEngine
 import com.manga.translator.store.GlossaryRepository
 import com.manga.translator.store.BrowserFavoriteRepository
 import com.manga.translator.store.BrowserHistoryRepository
@@ -26,6 +27,8 @@ import com.manga.translator.translate.LocalTextDetector
 import com.manga.translator.translate.LocalTranslator
 import com.manga.translator.translate.MlKitLocalTextDetector
 import com.manga.translator.translate.MlKitLocalTranslator
+import com.manga.translator.translate.OcrColumnMisreadDetector
+import com.manga.translator.translate.OcrQualityGate
 import com.manga.translator.translate.OpenAiVisionClient
 import com.manga.translator.translate.PaddleOcrLocalTextDetector
 import com.manga.translator.translate.TextBlock
@@ -141,7 +144,16 @@ object ServiceLocator {
             }
         )
         localTranslator = MlKitLocalTranslator()
-        eraseProcessor = TieredEraseProcessor()
+        // 「模型擦字」档的 AOT 推理引擎。该档位 2026-11-20 已撤下（实测三种 mask 都有伪影，
+        // 见 EraseEngine.AOT 的注释），但引擎与整条接线保留：
+        // - 构造只存 context，ORT 环境与 session 都是 lazy，档位不可选就永远不会加载；
+        // - assets 里不再带模型（省 11.7MB 包体积），ensureReady 会返回 model_missing；
+        // - 将来换模型时只需放回 assets + 把 EraseEngine.AOT 的 selectable 改回 true。
+        val aotEngine = runCatching { AotInpaintEngine(appContext) }.getOrElse { err ->
+            Log.w("ServiceLocator", "aot_engine_create_failed msg=${err.message}")
+            null
+        }
+        eraseProcessor = TieredEraseProcessor(modelEngine = aotEngine)
         cleanedImageProcessor = CleanedImageProcessor()
         bubbleRegionDetector = BubbleRegionDetector()
         bubbleColorExtractor = BubbleColorExtractor()
@@ -260,14 +272,21 @@ object ServiceLocator {
     }
 
     /**
-     * 把位图编码成多模态 OCR 用的 JPEG data URL。
+     * 把位图编码成多模态请求用的 JPEG data URL（OCR 重读 / 带图翻译共用）。
      *
-     * 像素量超过 [VISION_MAX_PIXELS] 时等比缩小（长图 webtoon 一页 720×6000+，
-     * 原样编码既慢又超模型输入预算；4MP 足够 OCR 认清台词字号）。
+     * 像素量超过 [maxPixels] 时等比缩小（长图 webtoon 一页 720×6000+，
+     * 原样编码既慢又超模型输入预算）。
+     *
+     * 2026-11-12 带图翻译：参数化 maxPixels/quality —— 翻译上下文图不需要 OCR 的
+     * 4MP 清晰度（看懂说话人/场景即可），用更小的预算换更低的耗时与 token。
      */
-    private fun encodeBitmapForVision(bitmap: android.graphics.Bitmap): String {
-        val scaled = if (bitmap.width.toLong() * bitmap.height > VISION_MAX_PIXELS) {
-            val scale = kotlin.math.sqrt(VISION_MAX_PIXELS.toDouble() / (bitmap.width.toLong() * bitmap.height))
+    fun encodeBitmapForVision(
+        bitmap: android.graphics.Bitmap,
+        maxPixels: Long = VISION_MAX_PIXELS,
+        quality: Int = 80
+    ): String {
+        val scaled = if (bitmap.width.toLong() * bitmap.height > maxPixels) {
+            val scale = kotlin.math.sqrt(maxPixels.toDouble() / (bitmap.width.toLong() * bitmap.height))
             android.graphics.Bitmap.createScaledBitmap(
                 bitmap,
                 (bitmap.width * scale).toInt().coerceAtLeast(1),
@@ -278,7 +297,7 @@ object ServiceLocator {
             bitmap
         }
         val bos = java.io.ByteArrayOutputStream()
-        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bos)
+        scaled.compress(android.graphics.Bitmap.CompressFormat.JPEG, quality, bos)
         val bytes = bos.toByteArray()
         val base64 = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
         if (scaled !== bitmap) scaled.recycle()
@@ -338,7 +357,52 @@ class EngineSelectingTextDetector(
     ): List<TextBlock> {
         val settings = ServiceLocator.settingsRepository.getSettings()
         val local = detectWithEngineFallback(bitmap, sourceLanguageId, seamTopPx, seamBottomPx)
-        return maybeVisionFallback(bitmap, local, sourceLanguageId, settings)
+        val adjusted = maybeColumnMisreadFallback(
+            bitmap = bitmap,
+            local = local,
+            sourceLanguageId = sourceLanguageId,
+            seamTopPx = seamTopPx,
+            seamBottomPx = seamBottomPx,
+            settings = settings
+        )
+        return maybeVisionFallback(bitmap, adjusted, sourceLanguageId, settings)
+    }
+
+    /**
+     * 横排韩文/日文被读成竖排列时，用 Paddle 重读一次（2026-11-11）。
+     *
+     * 现场：对齐夹具左对齐组（三行字符纵向对齐）被 ML Kit 读成 `첫두셋 / 번번 / 째째줄줄`
+     * 三个竖列，右对齐/居中组正常。只在「ML Kit + 判别命中」时触发一次，Paddle 结果
+     * 目标脚本字符更多才替换（[OcrQualityGate.visionBeatsLocal] 同口径）。
+     */
+    private fun maybeColumnMisreadFallback(
+        bitmap: android.graphics.Bitmap,
+        local: List<TextBlock>,
+        sourceLanguageId: String,
+        seamTopPx: Int,
+        seamBottomPx: Int,
+        settings: com.manga.translator.store.AppSettings
+    ): List<TextBlock> {
+        if (OcrEngine.fromId(settings.ocrEngine) != OcrEngine.ML_KIT) return local
+        if (!OcrColumnMisreadDetector.looksLikeVerticalMisread(local)) return local
+        Log.d(
+            TAG,
+            "ocr_column_misread blocks=${local.size} :: " + OcrColumnMisreadDetector.describe(local)
+        )
+        val paddleBlocks = runCatching {
+            paddle.detect(bitmap, sourceLanguageId, seamTopPx, seamBottomPx)
+        }.getOrElse { err ->
+            Log.w(TAG, "paddle_column_fallback_fail reason=${err.message?.take(80)}")
+            null
+        }
+        if (paddleBlocks != null &&
+            OcrQualityGate.visionBeatsLocal(paddleBlocks, local, sourceLanguageId)
+        ) {
+            Log.d(TAG, "ocr_column_fallback ok=true ml=${local.size} paddle=${paddleBlocks.size}")
+            return paddleBlocks
+        }
+        Log.d(TAG, "ocr_column_fallback ok=false paddle=${paddleBlocks?.size ?: -1}")
+        return local
     }
 
     /** 原有引擎选择：Paddle 失败/为空回退 ML Kit。 */

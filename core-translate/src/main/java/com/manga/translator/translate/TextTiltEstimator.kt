@@ -358,6 +358,9 @@ object TextInkBounds {
     /** 相对原框最多外扩多少（字形偶尔比 OCR 框胖一点，但要防跑飞）。 */
     const val MAX_EXPAND_RATIO = 0.12f
 
+    /** 亮墨迹占比超过该值视为「辉光被当成墨迹」（正常字形在紧框内很少超过 40%）。 */
+    const val GLOW_INK_MAX_RATIO = 0.40f
+
     /**
      * 在 `[left, top, right, bottom)` 内找墨迹紧包围盒。
      *
@@ -375,7 +378,28 @@ object TextInkBounds {
         var darkCount = 0
         for (i in 0 until total) if (luma[i] <= threshold) darkCount++
         if (darkCount == 0 || darkCount == total) return null
-        val inkIsDark = darkCount * 2 <= total
+        var inkIsDark = darkCount * 2 <= total
+
+        // 发光字收紧（2026-11-20 修「旁白文字偏左+偏大」）：
+        // 辉光比字核暗得多但比背景亮，OTSU 的两聚类切分在这种框里不可信，两种翻车形态：
+        // ① 阈值切在 背景|辉光 之间 → 墨迹 = 辉光+字核（亮 minority 密到 40%+）→ 框被辉光撑大；
+        // ② 暗背景仅以微弱优势占多数 → minority 翻转成背景（inkIsDark=true）→ 框直接撑满。
+        // 两种形态的共同签名是 **minority 占比 > 40%**（正常字形在紧框内很稀疏），
+        // 处理同招：把阈值抬到 OTSU 与最亮值的中间重新找**亮字核**， viability
+        // （数量在 [MIN_INK_PIXELS, 40%] 内）不过就保留原口径（宁可不动，不可收过头）。
+        // 暗字（黑字白底）时亮侧 = 背景，永远过不了 viability → 完全不触发，零回归面。
+        var inkThreshold = threshold
+        if (minOf(darkCount, total - darkCount).toFloat() > total * GLOW_INK_MAX_RATIO) {
+            var maxLuma = 0
+            for (i in 0 until total) if (luma[i] > maxLuma) maxLuma = luma[i]
+            val coreThreshold = threshold + (maxLuma - threshold) / 2
+            var coreCount = 0
+            for (i in 0 until total) if (luma[i] > coreThreshold) coreCount++
+            if (coreCount >= MIN_INK_PIXELS && coreCount.toFloat() <= total * GLOW_INK_MAX_RATIO) {
+                inkThreshold = coreThreshold
+                inkIsDark = false
+            }
+        }
 
         var minX = width
         var minY = height
@@ -386,7 +410,7 @@ object TextInkBounds {
             val rowBase = y * width
             for (x in 0 until width) {
                 val value = luma[rowBase + x]
-                val isInk = if (inkIsDark) value <= threshold else value > threshold
+                val isInk = if (inkIsDark) value <= threshold else value > inkThreshold
                 if (!isInk) continue
                 ink++
                 if (x < minX) minX = x

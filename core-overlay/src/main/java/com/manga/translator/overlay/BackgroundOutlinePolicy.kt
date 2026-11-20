@@ -49,26 +49,37 @@ object BackgroundOutlinePolicy {
      * @param rect       气泡内容框（拼接图像素坐标）
      * @param bgType     气泡背景类型："solid"（实底）/ 其它（旁白、复杂背景）
      * @param originalHadOutline 原文是否自带描边（来自 [BubbleColorExtractor]）
+     * @param textChromatic 文字是彩色（色度 ≥ 40，2026-11-19）：彩色字一律描边 ——
+     *   原文白边和浅色背景亮度太近时采样不可分（真机：青字过曝底，白边丢失），
+     *   而彩色字带白边/黑边是漫画的通用排版，默认开不会错。
      */
     fun needsOutline(
         background: Bitmap?,
         rect: RectF?,
         bgType: String,
-        originalHadOutline: Boolean = false
+        originalHadOutline: Boolean = false,
+        textChromatic: Boolean = false
     ): Boolean {
         // 实底气泡在渲染层本来就只画纯色衬底、从不描边（CSS 里描边只挂在 .mt-bg-none 上），
         // 这里直接给 false 保持两边口径一致。
         if (bgType.equals("solid", ignoreCase = true)) return false
-        if (originalHadOutline) return true
+        if (originalHadOutline || textChromatic) return true
         val samples = brightnessSamples(background, rect)
         if (samples.size < MIN_SAMPLES) return true
         return isBusy(samples)
     }
 
     /** 诊断用：一句话说明这条为什么要/不要描边（日志里直接看这个）。 */
-    fun describe(background: Bitmap?, rect: RectF?, bgType: String, originalHadOutline: Boolean): String {
+    fun describe(
+        background: Bitmap?,
+        rect: RectF?,
+        bgType: String,
+        originalHadOutline: Boolean,
+        textChromatic: Boolean = false
+    ): String {
         if (bgType.equals("solid", ignoreCase = true)) return "solid"
         if (originalHadOutline) return "outline"
+        if (textChromatic) return "colored"
         val samples = brightnessSamples(background, rect)
         if (samples.size < MIN_SAMPLES) return "unknown"
         return if (isBusy(samples)) "busy" else "plain"

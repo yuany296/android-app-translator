@@ -6,6 +6,7 @@ import com.manga.translator.translate.BubbleRegion
 import com.manga.translator.translate.BubbleRegionType
 import com.manga.translator.translate.OcrBlockMergeRules
 import com.manga.translator.translate.OcrMergeDecision
+import com.manga.translator.translate.ReadingOrder
 import com.manga.translator.translate.TextBlock
 import com.manga.translator.translate.TextLineGeometry
 import kotlin.math.max
@@ -16,6 +17,20 @@ data class BlockMergeReject(
     val a: TextBlock,
     val b: TextBlock,
     val decision: OcrMergeDecision
+)
+
+/**
+ * 「被页面分界否决」的出对（诊断用，2026-11-20）。
+ *
+ * 与 [BlockMergeReject] 分开记：那个记的是**合并判据**拒绝，这个记的是
+ * [BubbleFirstRegionPlanner.crossesSeamBoundary] 的**缝屏障**拒绝 —— 后者在判据之前
+ * 就 return 了，以前完全不打日志。用户报「同一句话时好时坏地被拆成两块」时，
+ * 这两者必须能分开看，否则永远不知道是判据太严还是缝判得太死。
+ */
+data class SeamVeto(
+    val upper: TextBlock,
+    val lower: TextBlock,
+    val gapPx: Float
 )
 
 class BubbleFirstRegionPlanner {
@@ -29,9 +44,17 @@ class BubbleFirstRegionPlanner {
      */
     private var mergeRejectSink: MutableList<BlockMergeReject>? = null
 
+    /** 被分界屏障否决的出对汇（诊断用，见 [SeamVeto]）。 */
+    private var seamVetoSink: MutableList<SeamVeto>? = null
+
     /** 收集合并没有被采纳、但间隙接近上限的出对；传 null 关闭（默认）。 */
     fun setMergeDiagnostics(sink: MutableList<BlockMergeReject>?) {
         mergeRejectSink = sink
+    }
+
+    /** 收集被**页面分界屏障**否决的出对（间隙接近可合并上限时）；传 null 关闭（默认）。 */
+    fun setSeamVetoDiagnostics(sink: MutableList<SeamVeto>?) {
+        seamVetoSink = sink
     }
 
     fun buildBubblesFromAssignment(
@@ -253,12 +276,13 @@ class BubbleFirstRegionPlanner {
         val verticalReason = verticalLayoutReason(region, blocks)
         val verticalLayout = verticalReason != VERTICAL_REASON_NONE
         val orderedText = if (verticalLayout) {
-            blocks.sortedWith(compareByDescending<TextBlock> { it.centerX() }.thenBy { it.top })
+            ReadingOrder.verticalBlocks(blocks)
                 .joinToString(separator = "") { it.text.trim().replace("\n", "") }
         } else {
             // 横排多行用空格连接成完整句子（之前用 \n 会把换行带进原文/译文，
             // ML Kit 逐行翻译时表现很怪；排版交给渲染侧按气泡宽度自动换行）。
-            blocks.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
+            // 2026-11-04：按视觉行读序，同行的矮字不能再被 top 排到更靠左的块前面。
+            ReadingOrder.horizontalBlocks(blocks)
                 .joinToString(separator = " ") { it.text.trim() }
         }.trim()
         if (orderedText.isBlank()) return null
@@ -653,7 +677,7 @@ class BubbleFirstRegionPlanner {
             grouped.getOrPut(root) { mutableListOf() }.add(block)
         }
         return grouped.values.map { members ->
-            members.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
+            ReadingOrder.horizontalBlocks(members)
         }
     }
 
@@ -665,7 +689,7 @@ class BubbleFirstRegionPlanner {
         separatedByWhitespace: ((TextBlock, TextBlock) -> Boolean)?
     ): List<List<TextBlock>> {
         if (blocks.size <= 1 || region.regionType != BubbleRegionType.BUBBLE) {
-            return listOf(blocks.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left }))
+            return listOf(ReadingOrder.horizontalBlocks(blocks))
         }
         val sortedBlocks = blocks.sortedWith(compareBy<TextBlock> { it.left }.thenBy { it.top })
         val parent = IntArray(sortedBlocks.size) { it }
@@ -708,7 +732,7 @@ class BubbleFirstRegionPlanner {
             grouped.getOrPut(find(index)) { mutableListOf() }.add(block)
         }
         return grouped.values.map { members ->
-            members.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
+            ReadingOrder.horizontalBlocks(members)
         }
     }
 
@@ -796,13 +820,28 @@ class BubbleFirstRegionPlanner {
         if (crossesTopBandBoundary(a, b)) return true
         val seam = seamBoundaryPx
         if (seam <= 0f) return false
-        val aAbove = a.bottom <= seam
-        val bAbove = b.bottom <= seam
+        // 归属按**行中心**判，不按底边（2026-11-20 用户反馈「有时候甚至没有截断，只是底部
+        // 紧贴边界」）：OCR 框的底边常比字形多出几像素，滚动位置差 1px 就能让「正好贴着缝
+        // 的那一行」从缝上方翻到缝下方 —— 同一页同一句时好时坏地被拆成两个气泡、两套字号。
+        // 按中心判，贴边与轻微溢出都稳定落在它真正所在的一侧。
+        val aAbove = a.centerY() <= seam
+        val bAbove = b.centerY() <= seam
         if (aAbove == bAbove) return false
         val upper = if (aAbove) a else b
         val lower = if (aAbove) b else a
         val gap = lower.top - upper.bottom
-        return gap > seamCutGracePx
+        if (gap <= seamCutGracePx) return false
+        // 贴线兜底（2026-11-20）：一个气泡的最后一行被截图分界切开时，上块（`혹시 입단식은`）
+        // 与下块（`볼 생각 있어?`）分处缝两侧、间隙超过余量 → 以前判「两个段落」拆成两个气泡，
+        // 用户看到「入团仪式 / 你打算去看吗？」两段两字号。判据见 [SeamSplitLineTail]。
+        if (SeamSplitLineTail.looksLikeSameBubbleTail(upper, lower, seam)) return false
+        // 诊断（只记「距离接近可合并上限」的出对，避免每页刷噪声）：用户报「同一句时好时坏
+        // 被拆成两块」时，`seam_veto` 有值 = 缝屏障的锅；没有 = 合并判据或区域归属的锅。
+        val averageLine = TextLineGeometry.averageLineHeight(upper, lower)
+        if (gap <= averageLine * OcrBlockMergeRules.LINE_GAP_MAX_RATIO * NEAR_MISS_GAP_FACTOR) {
+            seamVetoSink?.let { it += SeamVeto(upper = upper, lower = lower, gapPx = gap) }
+        }
+        return true
     }
 
     /** 两块分处「上一张图的条带」与本图之间 → 永不合并（上边界没有「被切开的一行」这种情形）。 */
@@ -981,6 +1020,23 @@ class BubbleFirstRegionPlanner {
         private fun boxOf(block: TextBlock): String =
             "${block.left.toInt()},${block.top.toInt()}," +
                 "${(block.right - block.left).toInt()}x${(block.bottom - block.top).toInt()}"
+
+        /**
+         * 把「被分界屏障否决」的出对压成**一行**（最多 [MAX_REPORTED] 条）。
+         *
+         * 只在对账「同一句为什么被拆成两块」时用：这条有值 → 缝判得太死；
+         * 没有值 → 去看 `block_merge_reject`（判据拒绝）与 `bubble_first_texts`（区域归属）。
+         */
+        fun seamVetoDiag(vetoes: List<SeamVeto>, maxReported: Int = MAX_REPORTED): String? {
+            if (vetoes.isEmpty()) return null
+            val sample = vetoes.take(maxReported).joinToString(" | ") { veto ->
+                "gap=${veto.gapPx.toInt()}" +
+                    " a=${boxOf(veto.upper)} b=${boxOf(veto.lower)}" +
+                    " texts=${veto.upper.text.replace('\n', '⏎').take(8)}" +
+                    "/${veto.lower.text.replace('\n', '⏎').take(8)}"
+            }
+            return "pairs=${vetoes.size} sample=[$sample]"
+        }
 
         private const val MAX_REPORTED = 3
     }

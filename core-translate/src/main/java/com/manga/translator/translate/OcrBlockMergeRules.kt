@@ -86,6 +86,18 @@ object OcrBlockMergeRules {
     /** 字号闸：两块行高之比小于它就不合并（参考项目 `heightRatio < 0.65`）。 */
     const val FONT_SCALE_MIN_RATIO = 0.65f
 
+    /**
+     * 字号闸的「同列堆叠」例外（2026-11-19）：沿行方向的两端边缘偏差都在平均
+     * 行内宽度的这个比例内时，视为同一段的上下行，跳过字号闸。
+     */
+    const val COLUMN_EDGE_TOLERANCE_RATIO = 0.08f
+
+    /**
+     * 「同列堆叠」例外的间距上限（相对较小行高，2026-11-19）：真机案例两块间隙
+     * 3px ≪ 行高 69；「标题 + 正文」形态的段间距 ≥ 0.5×行高，不得误入。
+     */
+    const val COLUMN_STACK_GAP_MAX_RATIO = 0.4f
+
     /** 间距上限相对平均行高的比例（参考项目合并 1.2×、段内拆分 1.1×，取更严的 1.1）。 */
     const val LINE_GAP_MAX_RATIO = 1.1f
 
@@ -151,7 +163,27 @@ object OcrBlockMergeRules {
         val gapLimit = avgLineHeight * LINE_GAP_MAX_RATIO
 
         // 字号闸（参考项目 `heightRatio < 0.65` → 不合并）。
-        if (minLineHeight / maxLineHeight < FONT_SCALE_MIN_RATIO) {
+        //
+        // 例外（2026-11-19）：「同列堆叠 + 紧贴」时跳过 —— 行高 = 框高 ÷ 行数，
+        // 行数在多行块上经常被低估（真机案例：4 行气泡被 ML Kit 拆成上下两块，
+        // 上块 109px 报 1 行 → 行高 109 vs 69 → 比例 0.63 被 FONT_SCALE 拒，
+        // 一个气泡翻成了两段两种字号）。两个条件同时满足才例外：
+        // 1. 沿行方向的两端边缘几乎重合（偏差 ≤ 平均行内宽度 8%）；
+        // 2. 行方向间隙 ≤ 较小行高的 40%（真机 3px vs 69px；「标题 + 正文」形态
+        //    的段间距 ≥ 0.5×行高，不会误入）。
+        val inlineWidthA = inlineExtent(a, vertical)
+        val inlineWidthB = inlineExtent(b, vertical)
+        val avgInlineWidth = ((inlineWidthA + inlineWidthB) / 2f).coerceAtLeast(1f)
+        val lineEdgesMatch = if (vertical) {
+            abs(a.top - b.top) <= avgInlineWidth * COLUMN_EDGE_TOLERANCE_RATIO &&
+                abs(a.bottom - b.bottom) <= avgInlineWidth * COLUMN_EDGE_TOLERANCE_RATIO
+        } else {
+            abs(a.left - b.left) <= avgInlineWidth * COLUMN_EDGE_TOLERANCE_RATIO &&
+                abs(a.right - b.right) <= avgInlineWidth * COLUMN_EDGE_TOLERANCE_RATIO
+        }
+        val stackGap = if (vertical) horizontalGap(a, b) else verticalGap(a, b)
+        val columnStacked = lineEdgesMatch && stackGap <= minLineHeight * COLUMN_STACK_GAP_MAX_RATIO
+        if (minLineHeight / maxLineHeight < FONT_SCALE_MIN_RATIO && !columnStacked) {
             return reject(OcrMergeReason.FONT_SCALE, a, b, vertical, gapLimit, avgLineHeight)
         }
 

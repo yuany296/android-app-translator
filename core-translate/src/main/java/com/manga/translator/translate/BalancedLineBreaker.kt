@@ -10,9 +10,17 @@ package com.manga.translator.translate
  * 1. **有些行只有一两个字** —— 贪心换行的经典毛病（末行孤字）；
  * 2. **断点落在词中间** —— 字符数均衡把「讨｜厌它」劈成两行。
  *
- * 这一层用「分词（ICU 词典分词）+ 实测宽度 + 动态规划」替换贪心：断点只在词边界，
- * 标点优先/禁则（行首不出现收尾标点、行尾不出现开引号），每行宽度尽量不超过可用宽度，
- * 行与行按**渲染宽度**均衡。
+ * 这一层用「分词（ICU 词典分词）+ 实测宽度」替换纯字符贪心：断点只在词边界，
+ * 标点优先/禁则（行首不出现收尾标点、行尾不出现开引号）。
+ *
+ * ## 2026-11-04：不再「拉平所有行」
+ *
+ * 用户反馈「排版太均匀，不好看」。根因：固定总宽时 `Σ(行宽 − 平均行宽)²` 的最优解
+ * 就是**等宽**，怎么调权重都改不了。现在分两条路：
+ *
+ * - 有原文逐行宽度比例（[lineWidthRatios]）→ DP 的每行目标宽度按比例分配，
+ *   译文模仿原文的「短-长-中」形状；
+ * - 没有 → **贪心填行 + 末行孤字修正**，行宽自然参差（[greedyWithOrphanFix]）。
  *
  * ## 三条渲染链路共用
  *
@@ -38,7 +46,7 @@ object BalancedLineBreaker {
     )
 
     /** 行首不能出现的收尾标点（会挂在前一行末尾）。 */
-    private val CLOSING_PUNCT = Regex("[。，、！？；：）］｝」』〉》’”…‥・,!?;:)\\]}]")
+    private val CLOSING_PUNCT = Regex("[。，、！？；：）］｝」』〉》’”…‥・,!?;:)\\]}\u0027\u0022]")
 
     /** 行尾不能出现的开引/开括号（会挂到下一行开头）。 */
     private val OPENING_PUNCT = Regex("[（［｛「『〈《“‘〔【(\\[{]")
@@ -65,6 +73,9 @@ object BalancedLineBreaker {
     /** 均衡断行最多支持几行（与渲染层 JS 的上限一致）。 */
     const val MAX_LINES = 8
 
+    /** 比例分配的每行目标宽度下限（平均单元数的倍数）：低于它说明比例里有窄条噪声。 */
+    const val MIN_TARGET_UNITS = 1.5f
+
     /**
      * 动态规划断行：把 [text] 断成恰好 [lineCount] 行。
      *
@@ -77,7 +88,15 @@ object BalancedLineBreaker {
         lineCount: Int,
         maxWidthPx: Float,
         measure: (String) -> Float,
-        tokenize: (String) -> List<Unit> = { segmentWithIcu(it) }
+        tokenize: (String) -> List<Unit> = { segmentWithIcu(it) },
+        /**
+         * 原文逐行宽度比例（可空，长度必须 = [lineCount]）。
+         *
+         * 给了就按它分配每行的目标宽度（模仿原文的「短-长-中」形状）；
+         * 没给就退回**贪心填行 + 末行孤字修正** —— 不再把所有行拉成一样宽
+         * （用户 2026-11-04：「排版太均匀，不好看」）。
+         */
+        lineWidthRatios: FloatArray? = null
     ): List<String>? {
         val raw = text.replace(Regex("\\s+"), " ").trim()
         val lines = lineCount.coerceIn(1, MAX_LINES)
@@ -86,7 +105,105 @@ object BalancedLineBreaker {
         if (units.size <= lines) return null
         units = splitOverwideUnits(units, maxWidthPx, measure)
         val widths = units.map { (measure(unitText(it))).coerceAtLeast(0f) }
-        return plan(units, widths, lines, maxWidthPx)
+        val ratios = sanitizeRatios(lineWidthRatios, lines)
+        return if (ratios != null && hasFeasibleTargets(ratios, widths)) {
+            plan(units, widths, lines, maxWidthPx, ratios)
+        } else {
+            // 贪心凑不出目标行数（例如调用方按硬换行算的行数比自然换行多）时，
+            // 退回等分 DP 保证「行数不变」这条硬约束。
+            greedyWithOrphanFix(units, widths, lines, maxWidthPx)
+                ?: plan(units, widths, lines, maxWidthPx, null)
+        }
+    }
+
+    /**
+     * 劣质比例守卫（2026-11-19）：OCR 在光晕/描边字上经常多切出窄条行框，宽度比例里
+     * 会混进一根「只装得下一两个字」的细条。DP 的代价是像素平方级，目标行宽差 1 个字
+     * 就是上万的开销，固定罚项（单单元成行 120）根本压不住 —— 真机案例：译文
+     * 「别说搏斗的痕迹，连逃跑的痕迹都没有。」的「连」被单独挤成一行。
+     *
+     * 任一行目标宽度装不下 [MIN_TARGET_UNITS] 个平均单元，整组比例不可信，
+     * 放弃并退回贪心 + 末行孤字修正（行数硬约束由调用方兜底）。合理的短行
+     * （如「없다.」两三字）仍能通过，不受影响。
+     */
+    internal fun hasFeasibleTargets(ratios: FloatArray, widths: List<Float>): Boolean {
+        if (widths.isEmpty()) return false
+        val total = widths.sum()
+        val ratioSum = ratios.sum()
+        if (total <= 0f || ratioSum <= 0f) return false
+        val minTarget = (total / widths.size) * MIN_TARGET_UNITS
+        return ratios.all { ratio -> total * ratio / ratioSum >= minTarget }
+    }
+
+    /**
+     * 从原文逐行框（百分比 `[left, top, right, bottom]`）算各行宽度比例。
+     *
+     * 行数对不上（块框合并/跨缝合并导致）/ 拿不到返回 null，调用方退回贪心。
+     */
+    fun lineWidthRatios(lineBoxes: List<FloatArray>?, lineCount: Int): FloatArray? {
+        if (lineBoxes == null || lineCount <= 1) return null
+        val boxes = lineBoxes.filter { it.size >= 4 }
+        if (boxes.size != lineCount) return null
+        val widths = boxes.sortedBy { it[1] }.map { (it[2] - it[0]).coerceAtLeast(0.01f) }
+        return widths.toFloatArray()
+    }
+
+    private fun sanitizeRatios(ratios: FloatArray?, lines: Int): FloatArray? {
+        if (ratios == null || ratios.size != lines || lines <= 1) return null
+        var sum = 0f
+        ratios.forEach { ratio ->
+            if (ratio.isNaN() || ratio.isInfinite() || ratio <= 0f) return null
+            sum += ratio
+        }
+        return if (sum > 0f) ratios else null
+    }
+
+    /**
+     * 贪心填行（每行都填到可用宽度），只修**末行孤字**：末行只有 1~2 个单元时，
+     * 从上一行挪最后一个单元下来（挪完不超宽才挪）。行数保持不变。
+     *
+     * 为什么不用 DP 均衡：固定总宽时 `Σ(行宽 − 目标)²` 的最优解就是等宽 ——
+     * 这正是「排版太均匀」的来源。模仿原文形状只能靠逐行目标宽度（[plan] 的 ratios 分支）。
+     */
+    private fun greedyWithOrphanFix(
+        units: List<Unit>,
+        widths: List<Float>,
+        lines: Int,
+        maxWidthPx: Float
+    ): List<String>? {
+        val rows = mutableListOf<MutableList<Int>>()
+        var current = mutableListOf<Int>()
+        var used = 0f
+        units.indices.forEach { index ->
+            val width = widths[index]
+            if (used > 0f && used + width > maxWidthPx) {
+                rows += current
+                current = mutableListOf()
+                used = 0f
+            }
+            current += index
+            used += width
+        }
+        if (current.isNotEmpty()) rows += current
+        if (rows.size != lines) return null
+
+        val last = rows.last()
+        if (rows.size >= 2 && last.size <= 2) {
+            val previous = rows[rows.size - 2]
+            if (previous.size >= 2) {
+                val moved = previous.last()
+                val lastWidth = last.sumOf { widths[it].toDouble() }.toFloat() + widths[moved]
+                if (lastWidth <= maxWidthPx) {
+                    previous.removeAt(previous.size - 1)
+                    last.add(0, moved)
+                }
+            }
+        }
+        return rows.map { row ->
+            buildString {
+                row.forEach { index -> append(units[index].text).append(units[index].sepAfter) }
+            }.trimEnd()
+        }
     }
 
     /** 单元有效宽度 = 文本宽 + 段后空白宽。 */
@@ -152,12 +269,28 @@ object BalancedLineBreaker {
      * 代价 = Σ(行宽 − 目标行宽)² + 单单元成行罚 + 末行过短罚 + 超宽重罚
      *        − 标点后断行折扣（≥0）+ 行首收尾标点/行尾开括号重罚。
      */
-    private fun plan(units: List<Unit>, widths: List<Float>, lines: Int, maxWidthPx: Float): List<String>? {
+    private fun plan(
+        units: List<Unit>,
+        widths: List<Float>,
+        lines: Int,
+        maxWidthPx: Float,
+        lineWidthRatios: FloatArray?
+    ): List<String>? {
         val n = units.size
         if (n < lines) return null
         val prefix = FloatArray(n + 1)
         for (i in 0 until n) prefix[i + 1] = prefix[i] + widths[i]
-        val target = prefix[n] / lines.toFloat()
+        val total = prefix[n]
+        // 逐行目标宽度（2026-11-04）：给了原文行宽比例就按比例分配，模仿原文形状；
+        // 没给仍按等分（老行为，调用方现在只在有比例时走 DP）。
+        val ratioSum = lineWidthRatios?.sum()?.takeIf { it > 0f } ?: 0f
+        val targets = FloatArray(lines) { index ->
+            if (lineWidthRatios == null || ratioSum <= 0f) {
+                total / lines.toFloat()
+            } else {
+                (total * lineWidthRatios[index] / ratioSum).coerceIn(1f, maxWidthPx)
+            }
+        }
         val inf = Float.MAX_VALUE / 8f
 
         val cost = Array(lines + 1) { FloatArray(n + 1) { inf } }
@@ -167,10 +300,19 @@ object BalancedLineBreaker {
             for (end in line..(n - (lines - line))) {
                 var best = inf
                 var bestStart = -1
+                // 标点禁则当作**硬约束**（2026-11-20，真机 issue①）：
+                // 软罚分（FORBIDDEN_PENALTY = 600）会被行宽误差盖过去 ——
+                // 真机 `'伊瑟尔',我身边的银河啊。` 断成 `'伊瑟尔 / ',我身边的 / 银河啊。`，
+                // 行首的直引号与逗号（罚分 600）比「把两行拉平」的收益（>600）更便宜。
+                // 现在：同一状态下只要存在不含行首收尾标点的断点，就只在它们中间选；
+                // 全都违规时才退回罚分最小者（保证不会因为这条规则变成无解）。
+                var forbiddenBest = inf
+                var forbiddenStart = -1
                 for (start in (line - 1) until end) {
                     val previous = cost[line - 1][start]
                     if (previous >= inf) continue
                     val width = prefix[end] - prefix[start]
+                    val target = targets[line - 1]
                     var lineCost = previous + (width - target) * (width - target)
                     if (width > maxWidthPx) {
                         val over = width - maxWidthPx
@@ -181,19 +323,31 @@ object BalancedLineBreaker {
                     val lastText = units[end - 1].text
                     if (unitsOnLine == 1) lineCost += SINGLE_UNIT_PENALTY
                     if (end == n && unitsOnLine <= 2) lineCost += SHORT_LAST_PENALTY
+                    var forbidden = false
                     if (firstText.isNotEmpty() && CLOSING_PUNCT.matches(firstText.take(1))) {
                         lineCost += FORBIDDEN_PENALTY
+                        forbidden = true
                     }
                     if (lastText.isNotEmpty() && OPENING_PUNCT.matches(lastText.takeLast(1))) {
                         lineCost += FORBIDDEN_PENALTY
+                        forbidden = true
                     }
                     if (lastText.isNotEmpty() && CLOSING_PUNCT.matches(lastText.takeLast(1))) {
                         lineCost -= PUNCT_BONUS
                     }
-                    if (lineCost < best) {
+                    if (forbidden) {
+                        if (lineCost < forbiddenBest) {
+                            forbiddenBest = lineCost
+                            forbiddenStart = start
+                        }
+                    } else if (lineCost < best) {
                         best = lineCost
                         bestStart = start
                     }
+                }
+                if (bestStart < 0) {
+                    best = forbiddenBest
+                    bestStart = forbiddenStart
                 }
                 cost[line][end] = best
                 back[line][end] = bestStart

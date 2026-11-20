@@ -20,6 +20,9 @@ dependencies {
     implementation(project(":core-translate"))
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("org.opencv:opencv:4.10.0")
+    // AOT 漫画擦字模型推理（2026-11-20）。与 core-translate 的 Paddle OCR 同一版本，
+    // 避免同一进程里出现两份 ORT 原生库。
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.29.0")
 
     testImplementation("junit:junit:4.13.2")
 }

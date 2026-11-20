@@ -1,6 +1,7 @@
 package com.manga.translator.store
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -112,7 +113,7 @@ class GlossaryTextImportTest {
         val raw = "\"Eren|Yeager\",艾伦\n\"Levi|Ackerman\",利威尔"
         assertEquals(GlossaryImportFormat.CSV, GlossaryTextImport.detect(raw))
         assertEquals(
-            listOf("Eren|Yeager" to "艾伦", "Levi|Ackerman" to "利威尔"),
+            listOf(GlossaryEntry("Eren|Yeager", "艾伦"), GlossaryEntry("Levi|Ackerman", "利威尔")),
             GlossaryRepository.GlossaryCsv.parse(raw)
         )
     }
@@ -128,7 +129,7 @@ class GlossaryTextImportTest {
             ]
         """.trimIndent()
         assertEquals(
-            listOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
             GlossaryTextImport.parseJson(raw)
         )
     }
@@ -137,15 +138,15 @@ class GlossaryTextImportTest {
     fun json_glossaryEntriesAndTermsAliases() {
         val entries = """{"entries":[{"source":"Eren","target":"艾伦"}]}"""
         val terms = """{"terms":[{"source":"Levi","target":"利威尔"}]}"""
-        assertEquals(listOf("Eren" to "艾伦"), GlossaryTextImport.parseJson(entries))
-        assertEquals(listOf("Levi" to "利威尔"), GlossaryTextImport.parseJson(terms))
+        assertEquals(listOf(GlossaryEntry("Eren", "艾伦")), GlossaryTextImport.parseJson(entries))
+        assertEquals(listOf(GlossaryEntry("Levi", "利威尔")), GlossaryTextImport.parseJson(terms))
     }
 
     @Test
     fun json_fieldAliases() {
         val raw = """[{"term":"Eren","translation":"艾伦"},{"原文":"Levi","译文":"利威尔"}]"""
         assertEquals(
-            listOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
             GlossaryTextImport.parseJson(raw)
         )
     }
@@ -154,15 +155,36 @@ class GlossaryTextImportTest {
     fun json_arrayOfArrays() {
         val raw = """[["Eren","艾伦"],["Levi","利威尔"]]"""
         assertEquals(
-            listOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
             GlossaryTextImport.parseJson(raw)
         )
     }
 
     @Test
     fun json_keyValueObject() {
-        val parsed = GlossaryTextImport.parseJson("""{"Eren":"艾伦","Levi":"利威尔"}""").orEmpty().toMap()
-        assertEquals(mapOf("Eren" to "艾伦", "Levi" to "利威尔"), parsed)
+        val parsed = GlossaryTextImport.parseJson("""{"Eren":"艾伦","Levi":"利威尔"}""").orEmpty()
+        assertEquals(
+            mapOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            parsed.associate { it.source to it.target }
+        )
+        // 键值对格式没有备注位。
+        assertTrue(parsed.all { it.note.isEmpty() })
+    }
+
+    @Test
+    fun json_noteKeyIsParsedIntoEntry() {
+        val raw = """[{"source":"레오나르도","target":"莱昂纳多","note":"女，称 莱小姐"}]"""
+        val parsed = requireNotNull(GlossaryTextImport.parseJson(raw))
+        assertEquals(1, parsed.size)
+        assertEquals("女，称 莱小姐", parsed[0].note)
+    }
+
+    @Test
+    fun markdown_thirdColumnIsNote() {
+        val raw = "| 原文 | 译文 | 备注 |\n| --- | --- | --- |\n| Eren | 艾伦 | 男 |\n| Levi | 利威尔 | "
+        val parsed = GlossaryTextImport.parseMarkdown(raw)
+        assertEquals("男", parsed.first { it.source == "Eren" }.note)
+        assertEquals("", parsed.first { it.source == "Levi" }.note)
     }
 
     @Test
@@ -181,7 +203,7 @@ class GlossaryTextImportTest {
             | Levi | 利威尔 |
         """.trimIndent()
         assertEquals(
-            listOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
             GlossaryTextImport.parseMarkdown(raw)
         )
     }
@@ -189,11 +211,11 @@ class GlossaryTextImportTest {
     @Test
     fun markdown_alignmentSeparatorVariants() {
         assertEquals(
-            listOf("Eren" to "艾伦"),
+            listOf(GlossaryEntry("Eren", "艾伦")),
             GlossaryTextImport.parseMarkdown("| source | target |\n|:---|--:|\n| Eren | 艾伦 |")
         )
         assertEquals(
-            listOf("Eren" to "艾伦"),
+            listOf(GlossaryEntry("Eren", "艾伦")),
             GlossaryTextImport.parseMarkdown("| source | target |\n| :---: | :---: |\n| Eren | 艾伦 |")
         )
     }
@@ -202,7 +224,7 @@ class GlossaryTextImportTest {
     fun markdown_headerWithoutSeparator() {
         val raw = "原文 | 译文\nEren | 艾伦\nLevi | 利威尔"
         assertEquals(
-            listOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
             GlossaryTextImport.parseMarkdown(raw)
         )
     }
@@ -211,23 +233,24 @@ class GlossaryTextImportTest {
     fun markdown_rowBeforeSeparatorIsTreatedAsHeader() {
         val raw = "| Eren | 艾伦 |\n| --- | --- |\n| Levi | 利威尔 |"
         // 分隔行上一行按 Markdown 语法就是表头，这里的第一行会被当成表头丢弃。
-        assertEquals(listOf("Levi" to "利威尔"), GlossaryTextImport.parseMarkdown(raw))
+        assertEquals(listOf(GlossaryEntry("Levi", "利威尔")), GlossaryTextImport.parseMarkdown(raw))
     }
 
     @Test
     fun markdown_escapedPipe() {
         val raw = "| 原文 | 译文 |\n| --- | --- |\n| Eren \\| Yeager | 艾伦 |"
         assertEquals(
-            listOf("Eren | Yeager" to "艾伦"),
+            listOf(GlossaryEntry("Eren | Yeager", "艾伦")),
             GlossaryTextImport.parseMarkdown(raw)
         )
     }
 
     @Test
-    fun markdown_extraColumnsIgnored() {
-        val raw = "| 原文 | 译文 | 备注 |\n| --- | --- | --- |\n| Eren | 艾伦 | 主角 |"
+    fun markdown_extraColumnsIgnoredBeyondThird() {
+        // 2026-11-12 起第三列是备注；第四列及以后仍然忽略。
+        val raw = "| 原文 | 译文 | 备注 |\n| --- | --- | --- |\n| Eren | 艾伦 | 主角 | 多余 |"
         assertEquals(
-            listOf("Eren" to "艾伦"),
+            listOf(GlossaryEntry("Eren", "艾伦", note = "主角")),
             GlossaryTextImport.parseMarkdown(raw)
         )
     }
@@ -236,7 +259,7 @@ class GlossaryTextImportTest {
     fun markdown_skipsEmptyCells() {
         val raw = "| 原文 | 译文 |\n| --- | --- |\n| Eren | 艾伦 |\n|  | 空 |\n| Levi |  |"
         assertEquals(
-            listOf("Eren" to "艾伦"),
+            listOf(GlossaryEntry("Eren", "艾伦")),
             GlossaryTextImport.parseMarkdown(raw)
         )
     }
@@ -253,7 +276,7 @@ class GlossaryTextImportTest {
             | Levi | 利威尔 |
         """.trimIndent()
         assertEquals(
-            listOf("Eren" to "艾伦", "Levi" to "利威尔"),
+            listOf(GlossaryEntry("Eren", "艾伦"), GlossaryEntry("Levi", "利威尔")),
             GlossaryTextImport.parseMarkdown(raw)
         )
     }

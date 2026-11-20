@@ -1,5 +1,676 @@
 # Todolist
 
+## 94. 用户 2026-11-19 第九轮：「정화.→净化。」字号缩水一半 —— halt 测宽修正 + bg=none 横向裕量
+
+### 一、定位（用户截图 + 14:07 日志）
+
+- 原文「정화.」（白字蓝光晕，单行大字）渲成「净化。」字号约为原文的一半。
+- 日志：OCR 块 `정화.@489,1125,300x158`（拼接图）→ 气泡框 28%×12%；拟合从原字高
+  起步后被**盒宽约束**压到 ~28px。三个因素叠加：
+  1. ML Kit 对光晕/描边字的宽度测量偏小 ~15%（框宽 ≈ 真实字宽的 84%）；
+  2. canvas 测宽带不上 `fontFeatureSettings`：渲染时全角句号按 halt 半宽，
+     测量按全宽 —— 每个句号多算 0.5 字宽（「净化。」= 多算半个字）；
+  3. 拟合的 padding（0.34em×2）再吃掉一点。
+
+### 二、实现（mt-overlay-renderer.js）
+
+- `measureTextPx`：node 的 computed style 带 halt 时，全角标点按半宽扣回
+  （`punctCount × 0.5 × fontSize`），canvas 测宽与 DOM 渲染同口径。
+- `fitBubbleFontSize`：bg=none 气泡拟合宽度加 25% 横向裕量
+  （`FIT_NONE_WIDTH_SLACK`）—— 文字居中，向两侧溢出到擦字补片上，通常仍是
+  同色背景；探针/缓存键用裕量后宽度，渲染节点 overflow:visible 不裁剪。
+- halt（居中标点挤压）从 content 移到气泡节点：font-feature-settings 继承到
+  content，且 measureTextPx 能从 node 的 computed style 读到。
+- JS 验收 246/246；构建 + `install -r` + 重启模拟器。
+
+### 三、验证
+
+- 同页重截：「净化。」字号应明显回升（约 +30~50%，因 halt 修正 + 25% 裕量）。
+- 若仍偏小：`adb logcat | grep MTFONT/MTBREAK` 发我；ML Kit 框宽偏小是 OCR 端
+  固有限制，裕量比例（FIT_NONE_WIDTH_SLACK）可再调。
+- 竖排（mt-jp-vertical）与 solid 气泡不受影响（裕量仅 bg=none；竖排另有安全系数）。
+
+## 93. 用户 2026-11-19 第八轮：颜色提取真实像素调参体系 —— 5 个错误案例全数达标
+
+### 一、定位（用户批量提供错误样例，确立调参工作流）
+
+- 用户工作模式（长期）：颜色/排版渲染错的**原样截图**发过来，Agent 存进
+  `core-overlay/src/test/resources/colorcases/`，用真实像素跑
+  [BubbleColorExtractor] 调算法，不再猜像素值。
+- 首批 5 个错误案例 + 1 个正对照：绿字羊皮纸（渲成黑字）、紫光晕暗底（深紫近黑）、
+  青字过曝底（白边丢失）、黄底绿字白边（渲成黑边）、霓虹粉暗底（暗紫无描边）、
+  白泡黑字（对照）。
+
+### 二、实现
+
+- `BubbleColorExtractor` 接 `PixelSource` 抽象（`extract(source, width, height, bubble)`），
+  JVM 单测直接喂真实截图（PNG 经 PowerShell 预转裸 RGB `.raw`，单测类路径无
+  java.awt）；`Color.alpha/rgb` 全部替换为位运算/手工打包。
+- **修复二次量化 bug**：`pickCoreInkColor` 返回的是颜色值，外层误当桶下标再过
+  一次 `bucketColor()`，选对的字身色被搅成浅薄荷绿（调参日志 winner=#529E2A、
+  上屏 #A6E2AA 的怪象即此）。
+- **字身核心色新口径**（`pickCoreInkColor`，替换此前一串守卫的胜者）：
+  彩色桶（色度 ≥ 30、票数 ≥ max(12, 总墨量 0.3%)）里先淘汰「离背景距离 <
+  最远彩桶 × 60%」的**抗锯齿混色桶**（混色必然在背景→填充连线的近背景端），
+  再按 `距离 × 票数^0.5` 选——白边/光晕票多但贴字身，混色近背景，只有字身
+  填充「又彩又远又有分量」。纯黑白字无彩色候选 → null → 保持众数（黑字不变）。
+- **彩色字一律描边**：`BackgroundOutlinePolicy.needsOutline` 增加
+  `textChromatic` 参数（填充色度 ≥ 40 → 需要描边）——青字过曝底案例的白边
+  与背景亮度太近，像素上不可分（originalHadOutline 探不出），改按「彩色字
+  常规配边」兜底；黑字白泡行为不变。
+- harness 结果与候选明细落 `build/colorcases-results.txt`（Gradle 不回显 println）。
+- 测试：`BubbleColorPixelCasesTest` 6 例（5 错案 + 1 对照，含色相/描边断言）、
+  `BubbleColorRulesTest` 字身核心色 3 例（最远彩簇/混色淘汰/黑字无候选）；
+  全模块测试绿，JS 246/246 不受影响；构建 + `install -r` + 重启模拟器。
+
+### 三、调参后结果（colorcases-results.txt）
+
+| 案例 | 调参前 | 调参后 |
+|---|---|---|
+| 绿字羊皮纸 | #000000 黑字 | #529E2A 绿字 + 白边 |
+| 紫光晕暗底 | #FEFEFE 白字黑边 | #2A02E2 紫字 + 白边 |
+| 青字过曝底 | 青字但无描边 | #0A7A86 深青 + 白边（彩色字一律描边） |
+| 黄底绿字 | #C2E266 浅混色 + 黑边 | #A2DA32 绿字 + 白边 |
+| 霓虹粉暗底 | #8E366E 暗紫 | #CA06BE 亮品红 + 白边 |
+| 白泡黑字（对照） | 黑字白边 | 不变 |
+
+### 四、遗留 / 后续
+
+- 已知限制：白边与背景亮度几乎相同（青字过曝底）时 originalHadOutline 探不出，
+  依赖「彩色字一律描边」兜底；黑字+白边的原有判定不受影响。
+- 品红案例渲染里文字后面有一块**擦除矩形痕迹**（擦字贴片没融合），单独问题待查。
+- 译文尾巴「..」等 OCR 噪点字符，待做噪声清理。
+
+## 92. 用户 2026-11-19 第七轮：一个气泡被 ML Kit 拆成两段两种字号 —— 字号闸「同列堆叠」例外
+
+### 一、定位（用户截图 + 13:55 日志）
+
+- 「그럼 그때 알려줄 테니 그동안은 초상화에서 쉬고 있어.」4 行气泡被拆成两段各自
+  翻译渲染（前 3 行大字 + 末行小一号）。日志：
+  `bubble_region_stats detected=0 blocks=2`（区域检测器本次没找到白泡，文字块走
+  散块分组）+ `block_merge_reject reason=FONT_SCALE gap=98>98 lh=89
+  a=463,72,349x109 b=466,0,351x69`。
+- 根因：行高 = 框高 ÷ 行数，多行块的行数被 ML Kit 低报（上块 109px 报 1 行
+  → 行高 109 vs 69，比例 0.63 < 0.65 字号闸）。两块左右边缘几乎重合
+  （Δleft=3 / Δright=5 / 宽 349 vs 351），是同一段的上下行。
+
+### 二、实现
+
+- `OcrBlockMergeRules.shouldMerge` 字号闸加「同列堆叠」例外，两条件同时满足才跳过：
+  1. 沿行方向两端边缘偏差 ≤ 平均行内宽度 8%；
+  2. 行方向间隙 ≤ 较小行高的 40%（真机 3px vs 69px；「标题 + 正文」形态的段间距
+     ≥ 0.5×行高不会误入 —— 现有 `fontScaleMismatchIsRejected` 测试（同宽同列、
+     比值 0.5、间隙 10px=0.5×行高）钉住该形态，仍被拒）。
+- 测试：`OcrBlockMergeRulesTest` +2 —— 真机案例回归（同列堆叠 → PARAGRAPH 合并）
+  与对照（不同列堆叠仍 FONT_SCALE 拒绝）；既有全部用例不受影响。
+- 构建 + `install -r` + 重启模拟器 app。
+
+### 三、验证
+
+- 同页重截：4 行气泡应合并为一段翻译渲染（单一字号）。
+- 注意：该气泡的旧译文还在句子缓存（分两段的原文各自一条）——合并后的原文是
+  一条新句，会自动重翻，无需清缓存；但旧的两条缓存会留在句子历史里（可手动作废）。
+
+## 91. 用户 2026-11-19 第六轮：居中文本被全角句号推向一侧 —— halt 标点挤压
+
+### 一、定位（用户截图 + 用户点破）
+
+- 「看来得让 / 你来干活了。」在白泡里偏左。用户点破根因：**全角句号的字身格是
+  一整个字宽，但字形只占格子左下角** —— 居中排版按整格计算，视觉上文字被推向
+  左边（行尾句号格 ≈ 0.75em 的右侧空白）。
+
+### 二、实现
+
+- 三条渲染链路对**居中**文本统一启用 `halt`（半宽标点变体，CJK 标点挤压的
+  标准做法；Source Han Sans / Noto Sans CJK 均支持，不支持则静默回退整宽）：
+  - DOM：`mt-overlay-renderer.js` 设 textAlign=center 时同步
+    `fontFeatureSettings='"halt" 1'`；
+  - TextView 覆盖层：`OverlayController` StrokeTextView（横排居中）设
+    `fontFeatureSettings`；竖排不适用（另一套 vert 特性，不在本口径）；
+  - PNG 绘制：`WebtoonImageTranslator.drawText` 的 paint 按对齐设置
+    （拟合后设置：halt 使标点变窄，绘制只会比拟合更窄，方向安全）。
+- 常量 `HALT_FONT_FEATURE` 放 core-overlay 顶层（三链路共用）。
+- 测试全绿（Kotlin + JS 246/246）；构建 + `install -r` + 重启模拟器 app。
+
+### 三、验证
+
+- 同页重截：居中气泡行尾的句号/逗号不再把文字推偏（标点占半宽）；
+  左/右对齐与竖排行为不变。
+
+## 90. 用户 2026-11-19 第五轮：「就」孤行真因 = 重排行超宽被二次软换行；渐变字身取彩色均值
+
+### 一、定位（用户截图 + 13:21 日志）
+
+- 日志 `MTBREAK rebalance ... text=别说搏斗的痕迹，就⏎连逃跑的痕迹都⏎没有。`——
+  重排结果是 3 行（无孤字），但截图是 4 行、「就」单占一行：**重排后的首行（9 字）
+  在真实 DOM 里超宽 1 字被浏览器软换行**。根因 = canvas `measureText` 与 DOM 排版
+  存在 1 字级误差（回退字体/字形成形差异）。用户判断「第一行位置不够」正确。
+- 颜色日志 `sampled_colors ... (top=#120266x41,#120262x30,#16026Ex29)`：紫字墨迹
+  1565 个采样里众数桶只有 41 票——彩色像素分散在几十个桶（渐变/光晕字身特征），
+  众数只能采到渐变最暗端 → 深紫近黑。
+
+### 二、实现
+
+- `mt-overlay-renderer.js` `rebalanceTextNode`：**渲染后校验** —— 设进 DOM 后用
+  `scrollHeight / lineHeight` 量实际渲染行数，超过目标行数就按 88% 内容宽收缩
+  重排一次，仍超则回滚贪心排版（防测量误差，DOM 链路特有；Kotlin 链路
+  StaticLayout/Paint 测宽与渲染同引擎无需校验）。日志带 applied width。
+- `BubbleColorExtractor.sampleInkColor`：累计彩色像素（色度 ≥ 40 且离背景够远）
+  的均值；`pickInkColor`（纯函数）决策 —— 彩色像素 ≥ 24 且众数桶占墨迹 < 8%
+  （= 颜色分散，渐变/光晕）时用彩色均值，否则维持众数。黑字白泡不受影响。
+- 测试：`BubbleColorRulesTest` +3（发散均值获胜/平坦填充维持众数/稀疏彩色不启用），
+  Kotlin 全绿；JS 验收 246/246；构建 + `install -r` + 重启模拟器 app。
+
+### 三、验证
+
+- 同页重截：「就」不应再孤行（若首选宽放不下会自动收缩重排或回滚，不再出现
+  测量误差导致的孤字）；紫字应呈中亮紫色（渐变均值）+ 白描边。
+- 若颜色仍偏暗：看 `sampled_colors` 的 `top=` 候选与文字色，继续调
+  `GRADIENT_DISPERSION_RATIO` / `GRADIENT_MIN_PIXELS`。
+
+## 89. 用户 2026-11-19 第四轮：确认重装生效 + 清句子缓存 + 墨色候选诊断
+
+### 一、定位（用户反馈「还是原样，要不要作废历史」）
+
+- 重装确认生效：`lastUpdateTime=13:07:17`，APK 内 mt-overlay-renderer.js 含新守卫；
+  13:09 用户重测日志 `MTBREAK rebalance ... text=别说搏斗的痕迹，连⏎逃跑的痕迹都没⏎有。`
+  —— 「连」已不再孤行（4 行→3 行；末行短是**模仿原文「없다.」短行形状**的既定行为）。
+- 「翻译内容还是旧的」= 句子缓存命中（`mt_sentence_translation.json`），不会重翻。
+- 颜色：13:09 该页采到 `#120266/#FEFEFE`（深紫 + 亮紫光晕被当背景）——
+  比黑好但比原文字身暗，需要候选桶数据裁决该取多亮。
+
+### 二、实现
+
+- 备份后清句子缓存：手工备份（本机 /tmp + 设备 `mt_sentence_translation.json.bak-20261119`）
+  → `am force-stop` → 删 `files/mt_sentence_translation.json` → 重启 app。
+  同页重截将重新走 DeepSeek（含跨气泡 cont / 跨页 prev 合并）。
+- `BubbleColorExtractor`：`BubbleColors.inkTopCandidates`（墨色像素数 Top3 候选桶，
+  纯 JVM 可测）；`sampled_colors` 日志追加 `(top=#色x数,...)`。
+- 备注脚本 `backup_device_data.bat` 在该模拟器上报「not debuggable」失败（run-as 实际可用），
+  本轮改手工备份单文件；脚本问题待查（P3）。
+
+### 三、验证
+
+- 用户重截同一页：应看到**重新翻译**的文本（不是旧缓存）；断行无孤字；
+  紫色字颜色以 `sampled_colors ... (top=...)` 为裁决依据再调。
+
+## 88. 用户 2026-11-19 第三轮：断行「连」孤行 + 紫色发光字被渲染成黑色 —— 渲染守卫两枚
+
+### 一、定位（用户截图，云端引擎下的渲染问题）
+
+- **断行**：旁白发光字被 OCR 多切出窄条行框，`lineWidthRatios` 把它当译文行宽比例；
+  DP 代价是像素平方级，目标行宽差 1 字即上万开销，固定罚项压不住 → 译文
+  「别说搏斗的痕迹，连逃跑的痕迹都没有。」的「连」被单独挤成一行、「有。」孤行。
+- **颜色**：外圈采样把「亮紫光晕」当背景，字行间露出的深色画面像素成了墨色主导桶
+  （渐变紫色分散在多个量化桶、单桶计数小，众数竞争输给平坦的深色），紫字渲染成黑字。
+- 另确认 12:46-48 的烂翻译是浏览器界面里引擎开关还在 ML Kit；12:54 起日志确认
+  走 `api.deepseek.com`（译文质量正常），用户配置无误。
+
+### 二、实现
+
+- `BalancedLineBreaker`（Kotlin）：新增 `hasFeasibleTargets` 守卫 —— 任一行目标宽度
+  < 1.5×平均单元宽时整组比例放弃，退回贪心 + 末行孤字修正（合理的短末行如
+  「없다.」不受影响，existing 测试 [1, 0.35] 仍走 DP）。
+- `mt-overlay-renderer.js`：`hasFeasibleLineTargets` 同权重镜像（DOM 渲染链路）。
+- `BubbleColorExtractor`：新增 `resolveColouredInkSuspicion` 守卫（与白描边守卫同构）
+  —— 主导墨色桶中性（色度 < 40）而存在「彩色（色度 ≥ 40）+ 离背景 ≥ 60 + 计数
+  ≥ max(64, 总墨量 4%, 主导桶 12%)」的桶时，按「像素数 × 色度」让位给彩色桶；
+  渐变彩色分散在多桶，故门槛放宽到主导桶的 12%。`bucketColor` 改手工位打包
+  （等价 Color.rgb），规则可在 JVM 单测直接跑。
+- 测试：`BalancedLineBreakerTest` +4（细条比例拒绝/合理短行保留/无孤字行/形状仍生效）、
+  `BubbleColorRulesTest` +3（紫字让位/黑字不劫走/主导已彩色不干预）、
+  JS 验收测试 +1（细条比例 3 行无单字行），JS 全套 246/246 通过。
+- 构建 + `install -r` 安装模拟器并启动（第 2 节新规）。
+
+### 三、验证
+
+- 同一页复测：「连」不再孤行（断行自然参差）；紫色发光字译文应带紫色 + 白描边。
+- 若颜色仍偶发不对：`adb logcat -s VisionClient:V TranslationPerf:V` 抓
+  `sampled_colors` 反馈，调 `COLOURED_GUARD_*` 三个阈值。
+
+## 87. 用户 2026-11-19 第二轮：跨页连句合并（prev 字段）—— 上一页末尾残句带进下一页整句翻
+
+### 一、定位（用户确认上一轮案例本身就是跨页的）
+
+- 一句话拆在两次截图/两页：上一页末气泡「태양의 신전에서도, 언론에서도」+
+  下一页首气泡「이 사제의 실종 경우를 모른다니.」。上一轮的 cont 标记是按单页算的：
+  末行恒不标（页内没有下一行），下一页首行也没有「承接上一页」的标记，
+  跨页断句仍各自独立翻成残片。
+
+### 二、实现
+
+- 新增 `app/CrossPageTailStore.kt`（纯内存）：按「来源类型 + 站点标签」隔离保存
+  上一页末尾的 cont 片段（raw 进缓存 key、normalized 进提示词），带 3 分钟新鲜期
+  （超时=用户已离开阅读流，丢弃防串作品），peek/consume 分离、用后即焚。
+- `PageTranslationResolver.resolveTranslations`：
+  - 翻译前：云端引擎 + 本页第一个气泡未命中缓存时，peek 尾巴（尾巴归一化文本与
+    首句相同=连续截图重叠，跳过）→ consume 并作为 `prevLine=(0, 尾巴)` 传入；
+  - 翻译后：模型返回的 `prev_t`（上一页半句的更好拆分译文）回写句子缓存
+    （key=上一页原文 raw，指纹同口径）——翻回上一页重截时命中的就是连贯前半段；
+  - 所有出口（全缓存/成功/失败）调用 `updateCrossPageTail`：末句按
+    `CrossBubbleContinuation.isSentenceIncomplete` 单独判（页内 flags 对末行恒 false，
+    不能复用）→ 未完结存尾巴、完结清尾巴。
+- `OpenAiVisionClient.translateTexts`：新增 `prevLine` 参数，随拆批/去图/单句重试
+  正确切分；命中下标的输入对象带 `"prev"` 字段；提示词新增规则：prev+text 当一句
+  翻、`t` 只回本行部分（prev 原文不得出现在 t）、可选 `prev_t` 返回上一页半句；
+  解析侧 `ParsedTranslations.prevByIndex` 收集 prev_t（带序号/无序号单句两种形态），
+  主译文同一套清理（去未配对符号、拒答丢弃）后经 `TextTranslationOutcome.prevTranslation` 带出。
+- 测试：`CrossPageTailStoreTest`（4 例：隔离/过期/焚毁/大小写）、
+  `TranslatePromptTest` +3（prev 提示词注入/不注入、输入 JSON prev 字段）、
+  `OpenAiVisionClientTest` +2（prev_t 带序号/单句无序号解析）。
+- 构建 + `install -r` 安装模拟器并启动（本轮起按 AGENTS.md 第 2 节新规执行）。
+
+### 三、验证
+
+- 真机复测：连续两屏出现跨页断句时，下一页首气泡的译文应是自然承接的「后半句」
+  （不再凭空补主语）；翻回上一页重截同一屏，末气泡应显示整句拆分后的前半段
+  （不再有句中句号）。
+- 日志：`TranslationTimer` 里 `cross_page_prev`（附加了 prev）、
+  `cross_page_prev_store`（回写了上一页缓存）；都没有说明尾巴没存上/被过期丢弃。
+
+## 86. 用户 2026-11-19：跨气泡连句合并翻译（cont 标记）—— 整句理解、按气泡拆回
+
+### 一、定位（用户报告截图，DeepSeek 云端引擎）
+
+- 韩文页一句话被排版拆进两个气泡：「태양의 신전에서도, 언론에서도」+
+  「이 사제의 실종 경우를 모른다니.」。按气泡逐条独立翻译时前半句没有谓语、
+  后半句没有主语，模型只能硬翻：前半句被补上句号（「…寺庙里。在新闻界」）、
+  后半句补了凭空主语（「我不知道这个牧师的消失。」），另有 실종→消失、
+  신전→寺庙 等词不达意。
+
+### 二、实现
+
+- 新增 `core-translate/CrossBubbleContinuation.kt`：按句末形态给每行原文打
+  cont 标记（话没说完、连着下一行）——行尾续接标点（逗号/顿号/破折号）直接命中；
+  韩语连接语尾（도/고/며/서/면/지만/니까/는데…）、日语接续助词（で/て/から/のに…）、
+  英语介词/连词按行尾词命中。句末标点（。.!？?…）视为完整句不标；刻意不收
+  가/이/는/은/를/을（口语常省略谓语收尾，误标多）；末行永不标。
+- `OpenAiVisionClient`：`translateTexts` 增加 `continuationFlags` 参数，
+  随拆批/去图重试/单句重试一起切分；输入 JSON 对命中的行写 `"cont": true`；
+  提示词注入连句规则：cont 行组与后续行合起来**当一句话翻**，再按气泡把译文
+  拆回各条（输出契约不变：仍是一行一条、i 不变）；cont 行不许补句末标点。
+  上下文块旧的「do not merge or split input lines」同步放宽为按 cont 例外。
+- `PageTranslationResolver`：缓存查询按整页顺序算 cont 标记，记录未命中句的
+  页内下标（缓存命中句不参与本批，但它们仍在整页上下文里，模型能看到后续行）；
+  云端分支把标记传给 `translateTexts`。ML Kit / 百度分支不消费（逐条硬翻，无提示词）。
+- 渲染端零改动：每个气泡仍贴自己的片段，`BalancedLineBreaker` 照常折行。
+- 测试：`CrossBubbleContinuationTest`（7 例，含真机案例回归）+
+  `TranslatePromptTest` 新增 4 例（连句指令注入/不注入、输入 JSON cont 字段），
+  `:core-translate:testDebugUnitTest` 336 例全绿。
+
+### 三、验证
+
+- 真机（DeepSeek）复测同一页：两个气泡应显示「…神殿里、新闻界里」+「也不知道
+  这位神父失踪的事」这类连贯拆分，前半句不再带句号、后半句不再凭空出现「我」。
+- 注意：这两句的旧译文已进句子缓存，同页重截会直接命中旧译文；
+  需先在句子历史删掉对应条目（或换新页验证）。
+
+## 85. 用户 2026-11-12 深夜第二轮：漏检句子定位（miss.log）—— 空区域补扫
+
+### 一、定位（真机日志 miss.log，ridibooks 内嵌浏览器链路）
+
+- 用户确认漏检句 `가끔은 아주 위험한 놈들도 나타나곤 했다.` **Paddle 能识别、
+  ML Kit 识别不到**；翻译历史无记录（没进管线）。
+- 日志证据：大量页面 `bubble_region_stats detected=2/3/4 blocks=0/1` ——
+  区域检测器找到了气泡，ML Kit 整页读不出或只读 1 块；
+  `ocr_vision_fallback` 全程未触发（多模态档案不可用 + 读出 1 个好气泡时
+  整页闸门也不报警）→ 漏检气泡无人兜底。
+
+### 二、实现
+
+- 新增 `app/RegionGapRescanner.kt`：
+  - `selectGapRegions`（纯几何）：`BUBBLE` 区域与所有文字块的相交面积比
+    < 0.08 即为缺口（面积下限 48×48，每页 ≤4 个）；
+  - `rescan`：缺口区域裁剪（外扩 0.35×短边，夹 [8,96]px）→ **备用本地引擎**
+    （ML Kit ↔ Paddle 互为备份）补检 → 全套几何（外框/逐行框/元素/多边形）
+    平移回全图坐标 → 与现有块重叠 ≥50% 丢弃 → 并回；
+  - `augmentBlocks`：两条链路共用入口（其他 OCR 引擎无本地备份，不补）。
+- 接入：`WebtoonImageTranslator.detectBubbles` 与
+  `TranslateOrchestrator.detectBubblesBubbleFirst`，在区域/文字块并行检测之后、
+  planner.route 之前补扫并回；`bubble_region_stats` 补上 `blocks=` 数。
+- 日志：TAG `RegionRescan`，`region_gap_rescan regions=N blocks=M gaps=K added=J`
+  / `gap_rescan_dup` / `gap_rescan_fail`。
+
+### 三、验证
+
+- `:app:testDebugUnitTest` **429 条**通过（新增 `RegionGapRescannerTest` 7 条：
+  缺口选择/整页空/覆盖阈值/小区域/数量上限/平移全几何/判重）；
+  `:app:assembleDebug` 通过；真机安装（备份 `…224227.tar`，启动正常）。
+- 真机复测：重翻 ridibooks 那几页，漏检句应出译文；logcat 过滤
+  `RegionRescan` 看 `gaps/added`。
+
+### 四、边界
+
+- 只对 `BUBBLE` 类型区域补扫（OUTSIDE 区域框不可靠）；百度 OCR 等无本地
+  备份引擎不补；补扫失败静默保持原结果。
+- 补扫每区域一次裁剪识别（~100-300ms），每页 ≤4 个缺口。
+
+### 五、撤回（2026-11-12 深夜第三轮，用户裁定）
+
+- **整体撤回**：用户实测**明显变慢且无收益**。根因复盘：
+  - 日志里 `regions=2/3/4 blocks=0` 的页面多为**本来就没有文字的纯画面页**
+    （区域检测器把装饰区域误判成气泡），ML Kit 读不出是正确的 —— 补扫在
+    这些页上白白跑 Paddle（每缺口一次检测模型推理），拖慢整本书的翻译；
+  - 真正的问题页只有个别气泡（`detected=2 blocks=1`）漏检，补扫也未对其
+    产生收益。
+- 已删除 `RegionGapRescanner.kt` / 测试 / 两处接入，恢复原链路；
+  `bubble_region_stats` 的 `blocks=` 计数保留（排障有价值）。
+- 后续方向（待用户确认后再做）：该书整体切 **Paddle 引擎**（首页 → OCR 服务）
+    是最对症的即时解法；如确需双引擎互补，应改为「仅用户主动重翻同一页时
+    对单个缺口做一次局部补扫」，避免纯画面页的全局开销。
+
+## 84. 用户 2026-11-12 晚：四连报 —— ①有的没翻译 ②居中误判左右对齐 ③省略号没翻 ④截页拆两句
+
+### 一、问题与根因
+
+1. **有的没翻译**：上一轮新增的拒答检测模式 `(抱歉|对不起)…(无法|不能)` 太宽，
+   「抱歉，我无法接受」这类**正常台词**被误判成拒答 → 回原文 → 用户看到「没翻译」。
+2. **居中被判成左右对齐**：`TextAlignment.infer` 的左/右对齐判据是「本侧边缘齐 +
+   （对侧散 **或** 行宽差 > 0.75×行高）」——两侧边缘都在容差内的居中/满宽文本
+   （OCR 行框略松时很常见）仅凭行宽差就被拖成左/右对齐。
+3. **省略号没翻**：`…/.../···` 判「语言中立」后**原样显示**，韩文形态留在画面上。
+4. **截页拆两句**：多行气泡跨缝时上半块在本图内（不贴缝）、下半块整块在条带里
+   （`dropped_tail` 还给下一张图），配对合并被高度上限（条带+1行）拒绝 →
+   一句台词在两张图上各翻半句。
+
+### 二、实现
+
+1. `TranslationCleanup`：拒答模式收紧 —— 中文必须带「翻译/处理/提供/协助」等
+   **元词**才判拒答（对齐英文已有的 translat/assist 口径）。
+2. `TextAlignment.infer`：判左/右对齐必须**对侧边缘确实不齐**（`> edgeTolerance`）；
+   两侧都齐时保守判居中（居中被拉到一侧的视觉代价 > 左排版译文居中）。
+3. `NonTranslatableText.normalizedDisplay`：省略号形态（…/.../···/‥/⋯）归一成
+   中文省略号「……」；`PageTranslationResolver` 不可翻分支接线。
+4. `SeamBubbleMerger.pairScore`：上下两块 **regionId 相同**（区域检测器认定同一
+   气泡，OCR 拆成两框）时高度上限放大一倍 —— 有容器证据才放宽，「整幅场景框
+   误配」事故（2026-10-03 收紧的历史）不会复发；同容器同时豁免句末标点拒绝。
+
+### 三、验证
+
+- `:app:testDebugUnitTest` + `:core-translate:testDebugUnitTest` **749 条**全绿
+  （新增：拒答道歉台词反例 1 条、对齐两侧齐居中 2 条、省略号归一 2 条、
+  同容器跨缝合并 1 条）；`:app:assembleDebug` 通过。
+- 真机安装（先备份 `…20261112-222317.tar`，`install -r`，启动正常 pid=7005）。
+- 复测清单见 `HumanTODO.md` 2026-11-12（第三十四轮）。
+
+### 四、边界
+
+- 问题 ①的其余可能原因（edge_defer 延后 / 云端部分失败 / 「读不出就别动」）
+  有各自提示或日志，若误判修复后仍见「没翻」，需按日志定位。
+- 问题 ④只放宽了「同容器」场景；无容器证据的多行跨缝块仍按原上限
+  （防误合并历史事故），若真机仍见拆句，发 `slice_classify`/`seam_verdict` 日志。
+
+### 五、修订（2026-11-12 深夜，用户复测反馈）
+
+- **撤回省略号归一**：用户澄清问题是「句中省略号在译文里偶尔丢失」（模型行为，
+  时有时无），不是「单独省略号气泡没翻」；归一改动改错了对象，已整体撤回
+  （`NonTranslatableText.normalizedDisplay` / resolver 接线 / 两个测试全部删除，
+  恢复原样展示口径）。句中省略号丢失暂不处理。
+- **问题 ①补充证据**：用户给出具体句子
+  `가끔은 아주 위험한 놈들도 나타나곤 했다.`（应为「偶尔也会出现极其危险的家伙。」），
+  **翻译历史里完全没有这条** → 句子根本没进翻译管线，不是拒答/翻译失败。
+  候选路径：OCR 漏读；浏览器链路接缝归属丢弃（dropped_tail 依赖「下一张必然
+  完整看到」，若下一张 neighbour 配对失败 topH=0 则两边都没人翻）；悬浮球链路
+  edge_defer / erase_skip。待用户复现日志定位（见 HumanTODO 第三十五轮）。
+
+## 83. 用户 2026-11-12：译文/盖板「移位」，疑似截页（条带）问题
+
+### 一、问题
+
+- 用户反馈「会有移位……好像是截页的移位」。现象细节待复现采集（见
+  `HumanTODO.md` 2026-11-12 第三十三轮），本轮先做代码层排查 + 修确定性 bug + 补日志。
+
+### 二、排查结论（代码层）
+
+- 悬浮球截图链路：`runOnce` 每帧先 `clearTranslationLayer()` 再画，`edge_defer`
+  延后的气泡不会残留旧译文 —— 排除「延后不清层」假设。
+- 浏览器条带链路发现**确定性 bug**：`prevBottomStrip`（上一张图的底部条带）复用为
+  本图 topStrip 时不检查宽度 —— `buildStitched` 按原尺寸画条带、`topH = 条带高度`，
+  两图宽度不同（广告页/异宽章节）时条带高度不对应本图比例，`-topH` 换算
+  （盖板/贴片/接缝带）整体平移 = 「截页移位」。
+- 其余候选（snap 位移抖动、配对状态变化导致 topH 有→无、blob 轮换重翻）需要
+  真机日志区分，本轮补齐日志等待复现数据。
+
+### 三、实现
+
+- **修复**：新增 `app/StripReusePolicy.kt`（纯函数）+ `EmbeddedBrowserScreen`
+  复用分支：宽度不同时等比重缩放到本图宽度再拼（日志 `strip_reuse_rescale`）；
+  `prevBottomStrip` 落局部 val（修复闭包捕获 var 的 smart cast 编译错）。
+- **日志**（TAG `EmbeddedBrowser` / `TranslationPerf`）：
+  - `strip_snap side=top|bottom req=H snapped=S shift=±px img=WxH`（snap 位移非零才打，
+    直接回答「这刀挪了多少、往哪边挪」）；
+  - `strip_reuse_rescale prev=WxH cur_w=W scaled=WxH`（宽度错配触发时）；
+  - `WebtoonImageTranslator` 的 `start` 打点补 `stitched=WxH`（topH/botH 与实际
+    拼接画布是否一致的直接证据）。
+
+### 四、验证
+
+- `:app:testDebugUnitTest` **421 条**通过（新增 `StripReusePolicyTest` 6 条：
+  等宽不复用/异宽重缩放/非法尺寸守卫/等比口径与 cropStrip 一致）；
+  `:app:assembleDebug` 通过。
+- 真机复现采集：见 `HumanTODO.md` 2026-11-12（第三十三轮）。
+
+### 五、边界
+
+- 移位的其它候选根因（snap 抖动 / 配对状态变化 / blob 轮换重翻）尚未闭环，
+  等用户复现日志（`strip_snap`、`strip_reuse_rescale`、`start stitched`、
+  `band_prep`、`content_reuse`）后下一轮定位。
+
+## 82. 用户 2026-11-12：提高翻译质量（参考 manga-image-translator / BallonsTranslator）
+
+### 一、背景与参考
+
+- 用户问「怎么提高翻译质量，有什么参考」。核实 GitHub 参考项目后按性价比排了
+  落地顺序（对话中用户批准）：
+  - [manga-image-translator](https://github.com/zyddnys/manga-image-translator) 的
+    `chatgpt_2stage`（视觉 OCR 纠错 + 带图翻译 + 拒答检测/未配对括号清理）；
+  - [BallonsTranslator](https://github.com/dmMaze/BallonsTranslator) 的
+    「+翻译历史」跨页上下文（token 预算、术语表「仅匹配」、备注列）。
+- 本轮做四件事：跨页上下文、带图翻译、术语备注、译文加固；
+  **明确不做**（后续轮次）：页面摘要+记忆、Stage-1 视觉 OCR 纠错全量重构、两遍翻译。
+
+### 二、实现
+
+- **跨页上下文**（参考「+翻译历史」）：
+  - `core-store/TranslationPageRepository`：`TranslationPageInfo.contextLines`
+    （`原文 => 译文`，阅读序；单行 ≤160 字符、每页 ≤60 行）；
+    `record(..., contextLines)`，同 run 多批追加去重、重跑覆盖、失败传空保留旧值；
+    `recentHistoryLines()`：同语言对 + 排除当前页 + 优先同 label（站点）/退回同 kind，
+    字符预算 2400、最多 4 页，**返回时间正序**（故事顺序）。
+  - `core-translate/OpenAiVisionClient.buildHistoryContextBlock`：`[H1]..[Hn]` 标号
+    （与 C 标号、输入序号都不同形，防错位）；指令「只用于人名/代词/语气连贯，
+    不翻译不照抄」。
+  - `app/PageTranslationResolver`：页面历史记录时机从缓存查询后挪到**各出口**
+    （全缓存/成功/失败），成功路径带最终译文组装台词行；翻译前查
+    `recentHistoryLines` 注入（仅云端引擎 + 开关开），timer 打点 `history_context`。
+  - 设置：独立 pref `translation_history_context_enabled` **默认开**
+    （只影响缓存未命中的新句）；首页新增「翻译质量」区块（`HomeScreen`）。
+  - **刻意不升句子缓存语义版本**：命中句子沿用既定译文是设计行为。
+- **带图翻译**（参考 `chatgpt_2stage` 的 `stage2_send_image`）：
+  - `translateTexts(..., pageImageDataUrl)`：user content 变 `[text, image_url]`
+    数组；提示词加「图已附带，用于理解说话人性别/场景/拟声词；输出契约不变」。
+  - 失败兜底：带图请求失败/解析失败 → 去图重发一次（日志 `translate_image_fallback`），
+    本轮后续请求（拆批/单句重试）全部纯文本。
+  - `PageTranslationResolver` 复用 `thumbnailSource`+裁剪参数（描述的就是「当前页」）
+    编码（`ServiceLocator.encodeBitmapForVision` 参数化：翻译用 1MP/JPEG75，
+    OCR 仍 4MP/JPEG80）；网页文字链路无图。
+  - 设置：`translation_vision_context_enabled` **默认关**（需翻译模型支持视觉）。
+- **术语备注**：
+  - `GlossaryEntry.note`（JSON `note` 键，旧数据默认空）；`add(…, note)`、
+    `update(…, note=null 保留)`；重命名（remove+add）保留备注。
+  - 提示词：`core-translate/GlossaryTerm(source, target, note)`（模块依赖方向不能
+    直接用 store 的 Entry）；`buildGlossaryLine` 渲染 `source=target (note)`，
+    有备注时补「备注可能含性别/称谓指引，要遵守」。`TermRepair`/指纹仍用 pair
+    （备注是建议性：改备注不作废句子缓存）。
+  - 导入：JSON `note/info/remark/备注/说明` 键；CSV/Markdown 第三列 = 备注
+    （第四列起忽略）；重复导入旧条目备注优先。导出：JSON 带 `note`；
+    CSV 有备注才出第三列。复制/合并术语表保留备注。
+  - UI：「添加术语」弹窗加「备注（可选）」输入（supportingText 给示例）；
+    条目行下方小字显示 `备注：…`（编辑态不显示）。
+- **译文加固**（参考 `chatgpt_2stage`）：
+  - `core-translate/TranslationCleanup`（纯函数）：
+    ①`stripUnpairedSymbols`：左右计数不等的括号/引号（CJK+ASCII）才删，
+      奇数个 ASCII `"` 才删；②`looksLikeRefusal`：中英日拒答话术（≤120 字符，
+      模式刻意保守）。
+  - 接入 `translateTexts`：拒答句进「未生效」判定（单句重试），
+    重试后仍拒答 → 回原文并计失败（不再把「我无法翻译」贴上屏幕）；
+    最终译文过 `stripUnpairedSymbols`（日志 `translate_cleanup` / `translate_refusal`）。
+
+### 三、验证
+
+- 单测全绿：`:core-store`（`TranslationPageRepositoryTest` +9：合并/追加去重/预算/
+  站点隔离/时间正序/单页超预算截断/JSON 往返含旧数据兼容；`Glossary*`/`ActiveMergeTest`
+  适配 GlossaryEntry + note 用例）；`:core-translate`（`TranslatePromptTest` +7：
+  H 标号块/顺序/截断/带图提示行/请求体形状；`GlossaryPromptTest` 重写 +4 备注用例；
+  `TranslationCleanupTest` 10 条）；`:app:testDebugUnitTest`；`:app:assembleDebug` 通过。
+- 真机人工复测清单见 `HumanTODO.md` 2026-11-12（第三十二轮）。
+
+### 四、边界
+
+- 跨页上下文只对云端引擎生效；旧页面记录没有 `contextLines`，功能对新翻译的页面
+  逐步生效（不迁移）；按 label（站点 host）隔离，label 为空退回同来源类型。
+- 带图翻译要求翻译模型本身多模态；被拒自动降级纯文本（多一次请求，日志可查）。
+- 术语备注的**行内编辑**入口本轮未做（改备注需删除重加或重新导入）；
+  添加/导入/合并/复制均支持。
+- 拒答检测刻意保守：宁可漏判（当普通译文），不可误伤正常译文。
+
+## 81. 用户 2026-11-11 第二轮：接缝覆盖层几何复用 + 竖列误读合并
+
+### 一、问题
+
+- **接缝覆盖层（内嵌浏览器）**：跨缝句子被放到下一页、翻回去才回到中间；旧盖板不清。
+- **竖列误读（截图/浏览器）**：对齐夹具左对齐组被 ML Kit 读成竖列
+  （`첫두셋 / 번번 / 짜째줄줄`），右对齐/居中组正常；`merge.log` 里
+  `mlkit_det_tiled blocks=8`，左组只有 3 个竖条块（如 `151,524,74x280`）。
+
+### 二、实现
+
+- **接缝**（`mt-overlay-renderer.js`）：
+  - `applySeamScene` 的 `signature` 加入 `band_left/top/width/height`、`top_h_px`、
+    `source_width/height`：几何一变强制重建（以前只比 `cleaned_url + bubbles`，
+    带高变了也复用旧节点 → 文字/盖板停在旧带位置）；
+  - 重建前 `restoreSeamHalves(seamKey)`：旧的两半先贴回，新场景随后由宿主
+    `MtOverlay.suppressBubble` 重新抑制，避免旧盖板残留。
+- **竖列误读**：
+  - 新增 `core-translate/OcrColumnMisreadDetector`：≥2 个「高 ≥ 1.2×宽、≤8 个字、
+    无空格」的竖排列块 + 纵向有重叠 + 同页至少一个明显横排块。
+  - `EngineSelectingTextDetector`：ML Kit 命中时用 **Paddle 重读一次**，
+    只有 `OcrQualityGate.visionBeatsLocal`（目标脚本字符更多）才替换。
+    日志 `ocr_column_misread` / `ocr_column_fallback ok=...`。
+
+### 三、验证
+
+- `OcrColumnMisreadDetectorTest` **5/5**；`core-translate` 全量单测通过；
+- `node app/src/test/js/mt-overlay-acceptance.test.js` **245/245**；
+- 真机 `install -r`（先 `backup_device_data.bat`）后 app 正常启动。
+
+### 四、待真机确认
+
+- 见 `HumanTODO.md` 2026-11-11（第三十一轮）。
+
+## 80. 用户 2026-11-11：截图翻译「文字区域」偏大 / 左偏（方案 1+3+4）
+
+### 一、问题
+
+- 用户：实时截图翻译「盖板没问题，有问题的是文字的区域」，左对齐语句尤其像左偏；
+- 设备记录（Lezhin，`sourceLanguage=en`）：OCR 只认出 `HLHL / www.lezhin.com / 27`，
+  区域框 `x=0, w=99.9%, h=24.7%`、内容框只有 `cx=65.6%, cw=8.6%`；
+  （语言问题已由用户把源语言改成韩文解决，本轮只修文字区域。）
+- 根因：文字框和盖板框不是同一个框 —— 盖板/擦字用 `BubbleGeometry.contentRect`
+  （原始内容框），文字还要过 `WritableAreaRefiner`：最小尺寸会按**中心**回撑到
+  58%/54%，左边界跟着移；字号又按整个内容框高算，多行气泡里的一行短译文被放大成
+  N 行字高。
+
+### 二、实现（按用户「1、3、4，2 先不做」）
+
+- `TranslateOrchestrator.prepareVisuals`：文字框直接复用盖板的**原始内容框**，
+  不再走 `WritableAreaRefiner`。方案 2（精修按对齐方向锚定回撑）暂不做。
+  日志 `content_rect bubble=… align=… lines=… raw=… render=…`。
+- `OverlayController`：字号基线改成**原文单行字高** =
+  内容框高 ÷ `max(sourceLineCount, 换行数 + 1)`；竖排仍按框高（本轮不动）。
+  日志 `text_font bubble=… lines=… lineH=… sp=…`。
+- 浏览器链路不动（仍用精修，用户本轮只反馈截图链路）。
+- **右对齐修复（同日，真机复现后定位）**：实底气泡的译文由 `drawPatchText` 画在擦字层上。
+  它用**整框宽度**构建 StaticLayout（对齐由布局自己做），但绘制原点用的是
+  `computeHorizontalTextRect().left`（右对齐时 = `rect.right - 文字宽`）——
+  行先右对齐到整框宽，再整体右移 `(框宽 − 文字宽)`，右边缘被推到
+  `rect.right + (框宽 − 文字宽)`，短句直接飞出气泡/屏幕（夹具右组实测文字到 x>1224，
+  左对齐/居中不受影响）。改为 `drawX = spec.rect.left + 1dp`，对齐交给 StaticLayout。
+- 夹具修正：`.verify/web/align.png` 右组原来右边缘 `712/743/752`（差 40px）、居中组中心
+  `378/438/360`（差 78px）—— 夹具本身没对齐，译文右对齐到内容框时看起来就偏。
+  `make_align_page.ps1` 改成按 `MeasureString` 实测宽度定位（右组固定右边缘 790、居中组固定
+  中心 450）；重新生成后实测右边缘 `787/785/783`、中心 `450.5/449.5/452`。
+  `TextAlignmentTest` 增加两条夹具实测行框用例。
+
+### 三、验证
+
+- `:app:testDebugUnitTest` / `:core-overlay:testDebugUnitTest` 全绿；
+- 真机 `install -r`（先 `backup_device_data.bat`）后 app 正常启动、无崩溃。
+
+### 四、待真机确认
+
+- 见 `HumanTODO.md` 2026-11-11（第三十轮）：左对齐起点、单行短译文字号、盖板不变。
+
+## 79. 用户 2026-11-11：韩文单字被拆成「我」/ 读序乱 / 排版太均匀 / 实时截页
+
+### 一、问题（用户原话）
+
+1. 「我的韩文单出来了」：Ridi 韩漫（ML Kit）第二行「내 | 일만 더 늘겠지.」被拆成两块，
+   「내」单独译成「我」贴在气泡中间；
+2. 「其他的分片合并也有问题，这里都乱序了」：原文被拼成「파고들어봐야, 더 늘겠지. 일만」；
+3. 「排版太均匀，不好看」；
+4. 实时截图（悬浮球）没有截页处理；内嵌浏览器条带是固定高度，切线可能切在气泡上。
+
+### 二、根因
+
+1. `MlKitDetachedClusterSplitter` 用 `0.45 × 较小元素边长` 做间距阈值，且「任一方向超限就断开」；
+   单字「내」的边长只有二三十像素，正常词距就超限。拆出的块带 `splitGroupId`，
+   `OcrBlockMergeRules` 拒绝再合并 → 只能单独翻译。
+2. 分组/成员排序用 `(top, left)`：同一视觉行里矮字的 `top` 更小，会被排到更靠左的块前面
+   （`더 늘겠지.` 排到 `일만` 前面）。
+3. `BalancedLineBreaker` 的 DP 代价 `Σ(行宽 − 平均行宽)²` 在固定总宽下最优解就是等宽，
+   调权重改变不了「均匀」。
+4. 实时链路只有当前视野；内嵌浏览器条带内边界固定高度。
+
+### 三、实现
+
+- **问题 3（拆分/读序）**
+  - 新增 `core-translate/ReadingOrder.kt`：视觉行分组（中心差 ≤ 0.5 × 较小行高）+ 行内 `left`；
+    竖排按列右→左。`TranslateOrchestrator`、`BubbleFirstRegionPlanner`、`WebtoonImageTranslator`
+    的分组与成员排序、文本拼接全部改用它；ML Kit 元素块内部也用视觉行重建文字/`lineBoxes`
+    （不再信 `lineIndex`）。
+  - 拆分阈值改成**行高**：同一视觉行只看横向间距（`0.8 × 行高`），不同行只看纵向间距。
+    `앗/쪽`（间距 0.9 字高）仍然拆开；韩文词距（0.3~0.6 字高）不再拆。
+  - `buildTranslateKey` 版本 `translate_v3` → `translate_v4`，旧缓存不再复用。
+  - `mlkit_cluster_split` 日志补元素框/行号（排障时能直接量词距 vs 行高）。
+- **问题 2（排版）**
+  - `BalancedLineBreaker.breakLines` 新增 `lineWidthRatios`：有原文逐行宽度就按比例分配
+    每行目标宽度（模仿原文「短-长-中」）；没有就**贪心填行 + 末行孤字修正**，
+    贪心凑不出目标行数时退回等分 DP 兜底。
+  - 三条渲染链路同权重：悬浮球 `OverlayController.rebalancedBubbleText`、整图 PNG
+    `WebtoonImageTranslator.balancedDrawText`、DOM `breakBalancedLines/formatBalancedLines`；
+    场景 JSON 新增 `source_line_widths`。
+- **问题 1（截页）**
+  - 新增 `app/StripEdgeSnapper.kt`：条带内边界在目标位置 ±96px 内找最近的空白行
+    （相邻像素通道差 ≤ 24），`cropStrip` 用它修正高度（对齐 SmartStitch 的「不切过气泡」）。
+  - 新增 `app/EdgeCutBubbleFilter.kt`：实时截图里内容框贴到上下边缘（0.5%）的气泡本帧
+    不擦、不翻、不画（原文保留），Toast 提示「滚动后再点一次」；日志 `edge_defer`。
+
+### 四、验证
+
+- `:core-translate:testDebugUnitTest` 全绿（新增 `ReadingOrderTest` 5 条、
+  `MlKitDetachedClusterSplitterTest` +2 条、`BalancedLineBreakerTest` +3 条）；
+- `:app:testDebugUnitTest` **415 条全绿**（新增 `EdgeCutBubbleFilterTest` 4 条、
+  `StripEdgeSnapperTest` 5 条）；
+- `node app/src/test/js/mt-overlay-acceptance.test.js` **245/245**（新增 profile/greedy 2 条）；
+- 真机 `install -r`（先 `backup_device_data.bat`）后 app 正常启动、无崩溃。
+
+### 五、边界
+
+- 实时截图选「延后」而不是跨帧拼接：底部那句在滚动前保持原文（用户已确认可接受）。
+- 气泡内不拆（按区域判定）本轮没做：ML Kit 检测器拿不到气泡区域，要改接口。
+- 内嵌浏览器只挪**条带内边界**，两张图之间真实的接缝仍由接缝逻辑处理。
+
 ## 78. 用户 2026-11-03：安全跑设备测试，避免测试卸载 app / 清本地数据
 
 ### 一、问题
@@ -4645,3 +5316,149 @@ bubble_first_result_stats regions=0 assignments=5 final=5   ← 气泡区域检�
   `route()` 用完立刻复位（planner 是复用的，避免把这条缝带给悬浮球链路）。
 - 验证：`:app:testDebugUnitTest` **159/159**（新增两条：跨缝两块不合并、贴着缝的同一行仍合并），
   已 installDebug。
+
+## 颜色/排版残留问题三连修（2026-11-20，交接文档 `.scratch/color-tuning/ISSUES.md`）
+
+用户把「颜色渲染错误 + 排版错误」的原样截图交给上一轮做像素级调参，留下 6 条问题，
+本轮把其中三条可离线复现的收口（③⑤ 需要用户提供具体页面与日志，仍未动）。
+
+### ① 行首直引号/逗号（断行禁则从软罚分改成硬约束）
+
+- 交接文档以为只是「Kotlin 侧漏加直引号」，实际 `CLOSING_PUNCT` 里早有 `\u0027`/`\u0022`。
+- 真正的毛病是**禁则只是 600 分的软罚分**：真机那句 `'伊瑟尔',我身边的银河啊。` 的三行分配里，
+  「行首挂标点」比「把两行拉平」便宜 600 分以上 → DP 照样把 `',` 断到行首。
+  新加的单测第一次跑就复现了这个失败，不是猜测。
+- 修：`BalancedLineBreaker.plan` 在同一个 DP 状态里分别记录「合规断点」与「违规断点」，
+  只要存在合规断点就只在合规里选；全都违规才退回罚分最小者（不会因此无解）。
+
+### ④ 红橙字 + 白边（灰白斑驳底）渲成白字黑边
+
+- 见 `.scratch/color-tuning/ISSUES.md` 问题④：填充分散在几十个量化桶里，每桶 < 12 票，
+  单桶门槛永远选不出它，白描边反而占满众数位。
+- 修：`BubbleColorExtractor.pickCoreInkByHueFamily`（色相族回退）—— 桶按 30° 分族求和，
+  族代表取族内最饱和一批成员的票数加权平均（#BB3A0B，真值 #C83A00）。
+  另加「族色相 ≈ 背景色相且有彩度 → 判为背景明暗梯度」的否决，专挡纯白字暗泡的蓝色尖刺，
+  两个案例不再互相打架。
+- 验收：red-hunter 用例取消 `@Ignore`，8 个颜色案例全通过，其余 7 个结果逐位不变。
+
+### ⑥ 气泡最后一行贴着接缝 → 被拆成「主体 + 底部小段」（两段两字号）
+
+- 交接时的猜测（分组层缺兜底）不对，根因在更上游：`MlKitSeamSplitter` 按**行中心**分侧，
+  缝压在某行上时这行被判到缝下方 → 拆出「下半块」，而这块**本身还跨缝** →
+  归属层按 cross 整块认领 → 一个气泡变两个气泡、两份译文、两个字号。
+- 修：只在「缝落在两行之间的空隙」时才拆（容差 1.5px）。缝穿过行框内部 = 截图分界压在
+  同一行上，拆开毫无意义（拆出来的还是跨缝块），整块交给归属层即可。
+- 验收：`MlKitSeamSplitterTest` 新增「缝穿行框不拆」「一条缝违规另一条合法仍拆」。
+
+### 验证
+
+- `:core-translate:testDebugUnitTest` 351 / `:core-overlay:testDebugUnitTest` 78 /
+  `:app:testDebugUnitTest` 426 —— **855 项全过，0 跳过**（此前 red-hunter 是 @Ignore）。
+- 已 `:app:assembleDebug` + `adb install -r` 装机启动。真机复测项见 `HumanTODO.md`。
+
+### 取证日志（issue③/⑤，2026-11-20）
+
+`detectBubbles` 新增 `ocr_script_mismatch`：首页源语言是韩/日时，若本页 OCR 结果里几乎没有
+对应脚本字符，打一行 `hangul/kana/han/latin` 计数 + 前 6 块原文。
+
+理由：「末行变 `o?`」「只认出前两个字」这类现场，先要分清是**模型读错语言**还是排版丢字。
+`o?` 没有任何谚文，若是整页都这样，就是识别器选错了语言（日文模型读韩文的经典形态，
+置信度还很高），重试排版参数没用。只取证不自动换模型重跑：整页重识别代价大，而且会掩盖
+真实原因 —— 真机日志出现这条之后再决定要不要做「脚本不匹配 → 换模型重跑」。
+
+### 折行：拟合行数从未参考原文行数（2026-11-20 第二轮，用户重发旧截图）
+
+用户重发「净化 → 净/化。」与「别那么死板嘛 → 别那么死/板嘛。」，并质疑「保住原文行数
+会缩字号」。定位：
+
+- `OverlayController` 里 `baseMaxLines = 框高/12dp + 1`（常 4~5 行）完全由**框高**推算，
+  与原文行数无关；拟合（`fitTextToBox`）取「能塞下的最大字号」，于是「多折一行 + 字号更大」
+  也满足约束，算法就选了它。中文比韩文宽，短译文特别容易多折一行，行变短、断点跟着乱。
+- 修：`BubbleLineLimit.preferredMaxLines` 先把行数上限压到原文行数；守不住（被截断，
+  或字号掉到放开方案的 85% 以下）才退回框高上限 —— 避免「为了守行数把字缩成蚂蚁」。
+- 诊断：`RenderDebug` 新增 `fit bubble=… srcLines=… strict=… boxMax=… sp=… trunc=… box=WxH`。
+- 单测：`BubbleLineLimitTest`（6 条）。**未加任何 OCR 补扫**（用户明确否决：会拖慢）。
+
+## ②⑥ 复测失败后的第二轮重修（2026-11-20 第四轮，交接文档 `.scratch/color-tuning/ISSUES.md`）
+
+用户真机复测裁定上一轮的 ②（净/化。折行）与 ⑥（气泡拆两段）**没有解决**。本轮找到
+各自剩下的根因并重修，全部离线复现 + 单测钉住。
+
+### ② 折行：三个叠加根因
+
+1. **用户在内嵌浏览器，走 JS 渲染器**（`mt-overlay-renderer.js`），上一轮只改了悬浮球
+   链路的 `OverlayController`。JS 拟合是「自由折行 + 探针溢出」，行数完全不受约束。
+   修：`fitBubbleFontSize` 增加行数守卫 —— 按 `source_line_count` 二分 strict 字号
+   （`probeLineCount` 数探针实际行数），`keepStrictLineCount`（≥ loose × 0.70）决定
+   守/放；缓存键加入行数；打 `MTFIT linefit` 诊断。
+2. **keep ratio 0.85 卡死本案例**：CJK 译文守单行常要缩到 0.75~0.85，两端
+   （`BubbleLineLimit.STRICT_SIZE_KEEP_RATIO` 与 JS `LINE_KEEP_RATIO`）一起降到 **0.70**。
+3. **拟合宽度 ≠ 渲染宽度**：`StrokeTextView` 的 dp(1)×2 内边距没扣，边界 case 拟合
+   放得下、视图折行。修：拟合与重排统一用「视图宽 − 2dp」；`TextFitResult.maxLines`
+   带出选中行数，`tv.maxLines = fit.maxLines`（视图不可能再多折一行）。
+
+### ⑥ 接缝拆段：拆分从块级合并层看不见的路径存活
+
+两条新定位的路径：**分组归属分家**（主体命中气泡区域、尾巴没命中 → 不同 assignment
+从未两两比较；`mergeOutsideContinuationsIntoBubbles` 要求逗号收尾，韩文 `은` 不满足）、
+**拆散组永不回并**（`splitGroupId` 按设计拒绝回并）。修：新增 `SeamBubbleTailMerger`
+（纯 Kotlin）在 `detectBubbles` 构泡后、翻译前对气泡列表跑 `SeamSplitLineTail` 同一套
+窄判据 + 新增硬条件 **缝必须落在接缝点 ±0.35 行内**（单测抓到：没有它，远处的缝挡不住
+「两个独立堆叠气泡被误并」—— 2026-10-03 事故形态）。合并后一份译文走正常翻译，
+跨缝交给归属层 cross 链路；命中时打 `seam_tail_merge` 日志。
+
+### 验证
+
+- `:app`（含 `SeamBubbleTailMergerTest` 9 条）/:core-overlay（含 BubbleLineLimit 新回归）/
+  `:core-translate` 单测全绿；JS 验收 `mt-overlay-acceptance.test.js` **251/251**
+  （新增 §7.4 行数守卫 4 条 + dom-stub 扩展：content scrollHeight 注入、computed
+  lineHeight 透传）。
+- `:app:assembleDebug` + `adb install -r` 装模拟器（emulator-5554）并启动。
+- 真机复测项与抓日志方法见 `HumanTODO.md` 第四轮。
+
+## 复测三连修（2026-11-20 第五轮：颜色粉字 / 净化仍折行 / 文字偏左）
+
+用户复测反馈：⑥ 接缝拆段**已解决** ✓；但①「白字渲成粉白色」、②「净化。」仍两行、
+新见「有些气泡文字偏左」。本轮逐一定位并修复。
+
+### 颜色：白字被渲成粉白 #FEDEE6（真机截图采样实证）
+
+用户截图采样：底部泡（다 같이 즐겁자고 하는 일에. → 这可是大家一起开心的事啊。）
+译文渲成 #FEDEE6（粉白），原文纯白。裁原图进 colorcases（white-on-darkred），
+5 档内容框复现：最松框下 **#CE568E（粉）→ 修复过程中还暴露 #6A5A96（紫灰）**。
+
+根因是**单桶核心色路线缺三道闸**（族回退路线本来就有/不受影响）：
+1. **[背景同色相]**：粉光晕桶与暗红背景同在 ±25° 色相带 —— 单桶路线没有族路线的
+   这条否决。补上（见下「已知盲区」）。
+2. **[族票弱]**：紫灰杂物（画面里紫发/贴纸越进内容框）所在色相族只有 22 票；
+   真填充族（9 个案例）都占总墨量 40%+。新常量 `CORE_INK_MIN_FAMILY_RATIO = 0.02`，
+   单桶候选所在族票数 < 总墨量 2% → 否决；族回退路线门槛同步从 0.3% 收紧到 2%。
+3. **[光晕混色]**：粉桶贴在「众数白 ↔ 背景同色相强色 #C20821」的混色线段上
+   （实测距离 ~31）。新常量 `CORE_INK_GLOW_MIX_MAX_DIST = 48`，贴线候选 → 否决。
+
+验证：white-on-darkred 5 档内容框全出 #FEFEFE；8 个既有案例结果逐一不变。
+**已知盲区（用户 2026-11-20 指出，本轮未能完全解决）**：「字身与背景同色相 + 白边」
+的合法形态（暗红泡上的亮红字描白边）会被 [背景同色相] 挡住 → 回退白边色（可读但非
+真实填充）。区分「同色相填充」与「同色相背景花纹」需要空间证据（填充聚在笔画内、
+花纹铺满内容框），桶统计分不开 —— 等真机案例进 colorcases 再定逃生门。
+
+### ② 净化。仍折行：第三条渲染链路漏守
+
+项目有**三条渲染链路**：悬浮球 OverlayController（已守）、DOM 覆盖层 JS（已守）、
+**画布兜底渲染 BubbleImageRenderer（漏）**——`browser_dom_overlay` 设置关闭或场景
+构建失败回退时走它，`fitFontSize` 无行数约束。修：`drawText`/`fitFontSize` 增加
+`sourceLineCount`/`maxLines` 参数，先按原文行数拟 strict 字号，
+`BubbleLineLimit.keepsStrictLimit`（0.70）决定守/放（BubbleLineLimit 改 public
+供 app 模块复用）；竖排不参与。
+
+### 文字偏左：对齐兜底把行框噪声放大成决定
+
+`TextAlignment.infer` 的老兜底「左/右/中取分布最稳的那个」——居中原文的 OCR 行框
+噪声（标点/引号让某侧边缘恰好最小）会把整段拖成左对齐。收紧：只有某侧边缘**真的
+在容差内稳定**（≤ edgeTolerance）才判左/右，否则一律居中；真左/右对齐（一侧稳 +
+对侧散）由显式分支接住。同步更新 `TextAlignmentTest` 被钉的兜底用例。
+
+### 验证
+
+- 三模块单测全绿 + JS 验收 251/251；assembleDebug + install -r 装模拟器并启动。
+- 真机复测项见 HumanTODO.md 第五轮。

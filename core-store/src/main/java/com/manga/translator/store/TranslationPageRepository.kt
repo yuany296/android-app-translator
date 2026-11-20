@@ -106,7 +106,17 @@ data class TranslationPageInfo(
     val compactCount: Int = 0,
     val fuzzyCount: Int = 0,
     val skippedCount: Int = 0,
-    val glossaryStaleCount: Int = 0
+    val glossaryStaleCount: Int = 0,
+    /**
+     * 当页台词（`原文 => 译文`，阅读顺序；2026-11-12 跨页上下文）。
+     *
+     * 参考 BallonsTranslator 的「+翻译历史」：翻译新页时把最近几页的定稿译文
+     * 注入提示词，统一人名、代词（他/她）与语气。句子缓存不保序、也拼不出
+     * 「这一页讲了什么」，所以页面记录自己带一份台词行。
+     *
+     * 旧记录没有这个字段（解析时默认空），功能只对**新翻译的页面**逐步生效。
+     */
+    val contextLines: List<String> = emptyList()
 ) {
     /** 详情弹层/卡片头用的标题：页面标题 → URL → 来源标签 → 页标识。 */
     fun displayTitle(): String {
@@ -138,6 +148,9 @@ class TranslationPageRepository(context: Context) {
      *
      * 写入在小文件上同步完成（通常 <2ms），调用方在 IO 线程执行；
      * 这样翻译返回时历史详情已经可读，不会出现「先看到句子、过一会儿才有页面详情」。
+     *
+     * @param contextLines 当页台词（`原文 => 译文`，阅读序），供跨页上下文查询
+     *   （[recentHistoryLines]）。翻译失败等拿不到最终译文的场景传空：保留旧值。
      */
     fun record(
         pageHash: String,
@@ -149,6 +162,7 @@ class TranslationPageRepository(context: Context) {
         translateEngine: String,
         translateProvider: String,
         translateModel: String,
+        contextLines: List<String> = emptyList(),
         now: Long = System.currentTimeMillis()
     ): TranslationPageInfo? {
         val key = pageHash.trim()
@@ -167,6 +181,7 @@ class TranslationPageRepository(context: Context) {
                 translateEngine = translateEngine,
                 translateProvider = translateProvider,
                 translateModel = translateModel,
+                contextLines = contextLines,
                 now = now
             )
             val next = entries.filterNot { it.pageHash == key } + merged
@@ -183,6 +198,42 @@ class TranslationPageRepository(context: Context) {
     }
 
     fun count(): Int = synchronized(lock) { loadAll().size }
+
+    /**
+     * 跨页上下文（2026-11-12）：取最近几页的定稿台词，供翻译新页时注入提示词。
+     *
+     * 过滤口径：
+     * - 同语言对（源/目标都相同）；
+     * - 排除当前页（重翻同一页时，它的旧译文不能当「前情」）；
+     * - 有 [contextLines] 的页才参与（旧记录 / 失败记录没有台词行）；
+     * - 站点隔离：优先取与当前页同 `label`（站点 host）的页；一条都没有时退回
+     *   同 [kind] 的页（截图链路 label 固定为「截图翻译」，两种口径等价）。
+     *   A 站的剧情不会串进 B 站的页面。
+     *
+     * 预算：按字符（[HISTORY_CONTEXT_MAX_CHARS]）+ 页数（[HISTORY_CONTEXT_MAX_PAGES]）
+     * 双上限，从**最新的一页往前**收，返回时反转成**时间正序**（故事顺序），
+     * 提示词里的「前情」应当顺着读。
+     */
+    fun recentHistoryLines(
+        excludePageHash: String,
+        sourceLanguage: String,
+        targetLanguage: String,
+        preferLabel: String,
+        kind: TranslationPageKind,
+        maxChars: Int = HISTORY_CONTEXT_MAX_CHARS,
+        maxPages: Int = HISTORY_CONTEXT_MAX_PAGES
+    ): List<String> = synchronized(lock) {
+        selectHistoryLines(
+            pool = loadAll(),
+            excludePageHash = excludePageHash,
+            sourceLanguage = sourceLanguage,
+            targetLanguage = targetLanguage,
+            preferLabel = preferLabel,
+            kind = kind,
+            maxChars = maxChars,
+            maxPages = maxPages
+        )
+    }
 
     fun clear() {
         synchronized(lock) {
@@ -218,6 +269,79 @@ class TranslationPageRepository(context: Context) {
         /** 页面级元数据上限：远大于句子表 5000 句对应的页数，文件通常 <1MB。 */
         const val MAX_ENTRIES = 1000
 
+        /** 单页台词行上限（每行是 `原文 => 译文`）：一页台词远超于此说明 OCR 炸了，截断保文件小。 */
+        const val PAGE_CONTEXT_MAX_LINES = 60
+
+        /** 单行台词字符上限：原文/译文两侧都算在内，超长行截断（提示词同样按此预算）。 */
+        const val PAGE_CONTEXT_LINE_CHAR_CAP = 160
+
+        /** 跨页上下文默认预算（字符）：约等于 600~800 tokens，只影响缓存未命中的新句。 */
+        const val HISTORY_CONTEXT_MAX_CHARS = 2400
+
+        /** 跨页上下文最多取几页：再往前剧情相关性急剧下降，token 却线性涨。 */
+        const val HISTORY_CONTEXT_MAX_PAGES = 4
+
+        /** 台词行归一化：去空白、掐单行长度、限行数（入库与查询共用同一口径）。 */
+        internal fun normalizeContextLines(lines: List<String>): List<String> {
+            return lines
+                .map { it.trim().replace(Regex("\\s+"), " ") }
+                .filter { it.isNotEmpty() }
+                .map { it.take(PAGE_CONTEXT_LINE_CHAR_CAP) }
+                .take(PAGE_CONTEXT_MAX_LINES)
+        }
+
+        /**
+         * 跨页上下文选页（纯逻辑，便于单测）：
+         * 同语言对 + 排除当前页 + 有台词行；优先同 label（站点），否则同 kind；
+         * 从最新往回收页（字符 + 页数双预算），返回前反转成时间正序（故事顺序）。
+         */
+        internal fun selectHistoryLines(
+            pool: List<TranslationPageInfo>,
+            excludePageHash: String,
+            sourceLanguage: String,
+            targetLanguage: String,
+            preferLabel: String,
+            kind: TranslationPageKind,
+            maxChars: Int = HISTORY_CONTEXT_MAX_CHARS,
+            maxPages: Int = HISTORY_CONTEXT_MAX_PAGES
+        ): List<String> {
+            val src = sourceLanguage.trim()
+            val dst = targetLanguage.trim()
+            val exclude = excludePageHash.trim()
+            val label = preferLabel.trim()
+            val filtered = pool
+                .filter { it.pageHash != exclude }
+                .filter { it.sourceLanguage.equals(src, ignoreCase = true) }
+                .filter { it.targetLanguage.equals(dst, ignoreCase = true) }
+                .filter { it.contextLines.isNotEmpty() }
+            val candidates = if (label.isNotEmpty()) {
+                filtered.filter { it.label.equals(label, ignoreCase = true) }
+                    .ifEmpty { filtered.filter { it.kind == kind } }
+            } else {
+                filtered.filter { it.kind == kind }
+            }
+            val selected = mutableListOf<TranslationPageInfo>()
+            var chars = 0
+            for (page in candidates.sortedByDescending { it.lastTranslatedAtMs }) {
+                if (selected.size >= maxPages) break
+                val pageChars = page.contextLines.sumOf { it.length }
+                if (selected.isNotEmpty() && chars + pageChars > maxChars) break
+                if (selected.isEmpty() && pageChars > maxChars) {
+                    // 单页就超预算：只保留这一页能装下的前几行，好歹有上下文。
+                    selected += page.copy(
+                        contextLines = page.contextLines.fold(mutableListOf()) { acc, line ->
+                            if (acc.sumOf { it.length } + line.length <= maxChars) acc += line
+                            acc
+                        }
+                    )
+                    break
+                }
+                selected += page
+                chars += pageChars
+            }
+            return selected.reversed().flatMap { it.contextLines }
+        }
+
         /**
          * 纯合并逻辑（便于单测）：
          * - `runId` 相同 → 同一页的多批翻译，句子统计累加；
@@ -235,6 +359,7 @@ class TranslationPageRepository(context: Context) {
             translateEngine: String,
             translateProvider: String,
             translateModel: String,
+            contextLines: List<String> = emptyList(),
             now: Long
         ): TranslationPageInfo {
             // 同一次逻辑运行：重跑（条带加高）或网页文字多批。
@@ -284,6 +409,15 @@ class TranslationPageRepository(context: Context) {
             } else {
                 stats.glossaryStaleCount
             }
+            // 台词行：同 run 的网页文字多批 → 追加去重；重跑/新 run → 覆盖；
+            // 新值为空（翻译失败拿不到最终译文）→ 保留旧值，不把「原文=>原文」灌进历史。
+            val normalizedLines = normalizeContextLines(contextLines)
+            val mergedContextLines = when {
+                accumulate -> (existing?.contextLines.orEmpty() + normalizedLines).distinct()
+                    .take(PAGE_CONTEXT_MAX_LINES)
+                normalizedLines.isEmpty() -> existing?.contextLines.orEmpty()
+                else -> normalizedLines
+            }
             return TranslationPageInfo(
                 pageHash = pageHash,
                 kind = if (context.kind != TranslationPageKind.UNKNOWN) {
@@ -317,7 +451,8 @@ class TranslationPageRepository(context: Context) {
                 compactCount = compactCount,
                 fuzzyCount = fuzzyCount,
                 skippedCount = skippedCount,
-                glossaryStaleCount = glossaryStaleCount
+                glossaryStaleCount = glossaryStaleCount,
+                contextLines = mergedContextLines
             )
         }
 
@@ -355,7 +490,13 @@ class TranslationPageRepository(context: Context) {
                         compactCount = item.optInt("compactCount", 0),
                         fuzzyCount = item.optInt("fuzzyCount", 0),
                         skippedCount = item.optInt("skippedCount", 0),
-                        glossaryStaleCount = item.optInt("glossaryStaleCount", 0)
+                        glossaryStaleCount = item.optInt("glossaryStaleCount", 0),
+                        contextLines = item.optJSONArray("contextLines")?.let { arr ->
+                            (0 until arr.length()).mapNotNull { idx ->
+                                arr.optJSONObject(idx)?.optString("line", "")?.trim()
+                                    ?.takeIf { it.isNotEmpty() }
+                            }
+                        }.orEmpty()
                     )
                 }
                 entries
@@ -392,6 +533,14 @@ class TranslationPageRepository(context: Context) {
                         .put("fuzzyCount", entry.fuzzyCount)
                         .put("skippedCount", entry.skippedCount)
                         .put("glossaryStaleCount", entry.glossaryStaleCount)
+                        .put(
+                            "contextLines",
+                            JSONArray().apply {
+                                entry.contextLines.forEach { line ->
+                                    put(JSONObject().put("line", line))
+                                }
+                            }
+                        )
                 )
             }
             return JSONObject().put("entries", arr).toString()

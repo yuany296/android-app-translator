@@ -69,13 +69,57 @@ internal object BubbleFitBoxPolicy {
     }
 
     /**
+     * 用**气泡区域框** [bubbleBox] 给容器加一道横向硬上限（2026-11-20 用户口径）。
+     *
+     * 用户原话：「气泡里的宽度可以放宽一点，**只要不超过气泡框就行**」。
+     *
+     * 为什么不能只靠 [expandSymmetrically] 的近侧限制：那道限制只管「不越出容器」，
+     * 而容器本身可能量歪 —— 白气泡画在白面板上时内壁扫描会一路量到面板边缘
+     * （模拟器实测：542 宽的字形框配到 996 宽的「容器」= 1.84 倍），译文于是铺到
+     * 542 宽的椭圆之外。区域框 [bubbleBox] 是按亮斑轮廓找的**气泡本体**，用它再夹一次，
+     * 才是「不超过气泡框」的字面含义。
+     *
+     * 三道闸，任一不满足就原样返回容器（宁可不夹，也不许把框夹到比字还窄）：
+     * 1. 区域框必须包住字形框的左右；
+     * 2. 区域框宽度 ≤ [maxRatio] × 字形框宽（挡「整片亮区」型假阳性）；
+     * 3. 夹完仍 ≥ 字形框宽。
+     *
+     * 只夹横向：行数只由宽度决定，纵向留白不影响折行，夹它只会平白压字号。
+     */
+    fun confineToBubbleBox(glyph: Box, container: Box, bubbleBox: Box?, maxRatio: Float): Box {
+        if (bubbleBox == null || !bubbleBox.isValid || !glyph.isValid) return container
+        if (bubbleBox.left > glyph.left || bubbleBox.right < glyph.right) return container
+        if (bubbleBox.width > glyph.width * maxRatio) return container
+        val left = maxOf(container.left, bubbleBox.left)
+        val right = minOf(container.right, bubbleBox.right)
+        if (right - left < glyph.width) return container
+        return Box(left, container.top, right, container.bottom)
+    }
+
+    /**
      * 绕 [glyph] 中点向 [container] 内部对称扩张，每侧留 [insetPx] 不贴描边。
      *
      * - [container] 为 null / 非法 / 内缩后已无空间 → 返回 [glyph]（不扩）；
      * - 扩张量受**近侧**限制：`half = min(中心到左, 右到中心)`，保证框不越出容器；
-     * - 只扩不缩：容器比字形框还窄/矮时返回 [glyph]。
+     * - 只扩不缩：容器比字形框还窄/矮时返回 [glyph]；
+     * - **横向另有硬上限** [maxWidthRatio] × 字形宽（默认不限）。
+     *
+     * ## 横向为什么要单独封顶（2026-11-20 模拟器实测）
+     *
+     * 用户口径：「字号和行数尽量和原图一样」。而横向扩框会让译文**折行位置**偏离原图：
+     * 字形框 542 宽的气泡被容器扩到 995 宽（1.84×）后，译文按 995 折行 → 行数从 3 变 2、
+     * 每行长达 900+，直接戳出 542 宽的椭圆（模拟器截图逐字可见）。字号本身没变大，
+     * 但「一行铺满整条气泡、还溢出边缘」看起来就是「字偏大」。
+     *
+     * 纵向扩框没有这个问题（行数只由宽度决定，多出来的高度只是让文字块居中摆放），
+     * 所以只有横向封顶。留 1.15 倍的余量是为了吸收 ML Kit 字形框偏窄的测量误差。
      */
-    fun expandSymmetrically(glyph: Box, container: Box?, insetPx: Float): Box {
+    fun expandSymmetrically(
+        glyph: Box,
+        container: Box?,
+        insetPx: Float,
+        maxWidthRatio: Float = Float.MAX_VALUE
+    ): Box {
         if (container == null || !container.isValid || !glyph.isValid) return glyph
         val inset = insetPx.coerceAtLeast(0f)
         val left = container.left + inset
@@ -89,7 +133,8 @@ internal object BubbleFitBoxPolicy {
         val halfWidth = minOf(centerX - left, right - centerX)
         val halfHeight = minOf(centerY - top, bottom - centerY)
 
-        val newHalfWidth = maxOf(glyph.width / 2f, halfWidth)
+        val widthCeiling = glyph.width / 2f * maxWidthRatio.coerceAtLeast(1f)
+        val newHalfWidth = maxOf(glyph.width / 2f, minOf(halfWidth, widthCeiling))
         val newHalfHeight = maxOf(glyph.height / 2f, halfHeight)
         val out = Box(
             left = centerX - newHalfWidth,

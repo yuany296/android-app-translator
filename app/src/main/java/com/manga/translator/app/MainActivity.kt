@@ -594,8 +594,8 @@ class MainActivity : ComponentActivity() {
                                         collection = detail,
                                         entries = glossaryEntries,
                                         onBack = { glossaryDetailCollection = null },
-                                        onAdd = { source, target ->
-                                            val ok = ServiceLocator.glossaryRepository.add(detail, source, target)
+                                        onAdd = { source, target, note ->
+                                            val ok = ServiceLocator.glossaryRepository.add(detail, source, target, note)
                                             if (ok) refreshGlossaryEntries() else toast("添加失败：已存在或已达上限")
                                             ok
                                         },
@@ -604,7 +604,13 @@ class MainActivity : ComponentActivity() {
                                                 toast("重命名失败：新原文已存在")
                                                 false
                                             } else if (ServiceLocator.glossaryRepository.remove(detail, oldSource) &&
-                                                ServiceLocator.glossaryRepository.add(detail, newSource, target)
+                                                // 备注跟条目走，重命名不丢（2026-11-12）。
+                                                ServiceLocator.glossaryRepository.add(
+                                                    detail,
+                                                    newSource,
+                                                    target,
+                                                    ServiceLocator.glossaryRepository.get(detail, oldSource)?.note.orEmpty()
+                                                )
                                             ) {
                                                 refreshGlossaryEntries()
                                                 true

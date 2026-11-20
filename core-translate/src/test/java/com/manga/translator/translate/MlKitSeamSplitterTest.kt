@@ -66,6 +66,43 @@ class MlKitSeamSplitterTest {
     }
 
     @Test
+    fun keepsBlockWhenSeamCutsThroughALineBox() {
+        // 2026-11-20（issue⑥）：截图分界正好压在一个气泡的最后一行上（紫色虚线贴着字底）。
+        // 这行本身跨缝 → 按行中心会把它拆到下半块，但没有「缝下的另一页内容」；
+        // 拆开后同一气泡变成「主体 + 底部小段」两块 → 两段译文、两个字号。
+        val block = block(
+            text = "혹시\n입단식은\n볼 생각 있어?",
+            lineBoxes = listOf(
+                floatArrayOf(100f, 100f, 500f, 140f),
+                floatArrayOf(100f, 160f, 500f, 200f),
+                floatArrayOf(100f, 220f, 500f, 260f)
+            )
+        )
+        // 缝穿过第三行（220~260），行中心 240 在缝下方。
+        val split = MlKitSeamSplitter.split(listOf(block), listOf(238f))
+        assertEquals(1, split.size)
+        assertEquals(block.text, split[0].text)
+        assertEquals(3, split[0].lineCount)
+    }
+
+    @Test
+    fun stillSplitsAtOtherSeamWhenOneSeamIsInsideALine() {
+        val block = block(
+            text = "第一行\n第二行\n第三行",
+            lineBoxes = listOf(
+                floatArrayOf(100f, 100f, 500f, 140f),
+                floatArrayOf(100f, 160f, 500f, 200f),
+                floatArrayOf(100f, 220f, 500f, 260f)
+            )
+        )
+        // 第一条缝穿过第一行（无效），第二条缝落在第二/三行之间（有效）。
+        val split = MlKitSeamSplitter.split(listOf(block), listOf(130f, 210f))
+        assertEquals(2, split.size)
+        assertEquals("第一行\n第二行", split[0].text)
+        assertEquals("第三行", split[1].text)
+    }
+
+    @Test
     fun noSeamOrNoLineBoxesReturnsInput() {
         val block = block(text = "第一行\n第二行", lineBoxes = null)
         assertTrue(MlKitSeamSplitter.split(listOf(block), emptyList()).single() === block)

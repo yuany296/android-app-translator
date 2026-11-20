@@ -79,19 +79,30 @@ object TextAlignment {
         if (centerSpread <= centerTolerance && centerSpread <= closestEdgeSpread * 0.6f) {
             return CENTER
         }
-        if (leftSpread <= edgeTolerance &&
+        // 2026-11-12（用户反馈「居中被判成左右对齐」）：判左右对齐必须**对侧边缘
+        // 确实不稳**。旧版只要「本侧齐 +（对侧散 或 行宽差大）」——两侧边缘都在
+        // 容差内的居中/满宽文本，仅凭两行宽度差（OCR 行框略松就超过 0.75×行高）
+        // 就被拖成左/右对齐。两侧都齐时无法区分「满宽左对齐」与「居中」，
+        // 保守判居中（居中排版被判到一侧的视觉代价 > 左排版译文居中）。
+        if (leftSpread <= edgeTolerance && rightSpread > edgeTolerance &&
             (rightSpread > leftSpread * 1.35f || widthSpread > averageHeight * 0.75f)
         ) {
             return LEFT
         }
-        if (rightSpread <= edgeTolerance &&
+        if (rightSpread <= edgeTolerance && leftSpread > edgeTolerance &&
             (leftSpread > rightSpread * 1.35f || widthSpread > averageHeight * 0.75f)
         ) {
             return RIGHT
         }
         if (centerSpread <= centerTolerance) return CENTER
-        if (leftSpread <= rightSpread && leftSpread <= centerSpread) return LEFT
-        if (rightSpread <= leftSpread && rightSpread <= centerSpread) return RIGHT
+        // 兜底（2026-11-20 收紧，用户复测「有些地方文字偏左」）：以前这里「左/右/中
+        // 取分布最稳的那个」—— 居中原文的 OCR 行框噪声（引号/标点/空格宽度让某侧
+        // 边缘恰好最小）会把整段拖成左对齐，译文在气泡里靠左。现在只有某侧边缘
+        // **真的稳**（离散度在 [edgeTolerance] 内）才判左/右，否则保守判居中 ——
+        // 与 2026-11-12 的取舍一致：居中排版被判到一侧的视觉代价 > 左排版译文居中。
+        // 真左/右对齐（一侧边缘稳 + 对侧散）由上面带 1.35 倍/行宽差条件的显式分支接住。
+        if (leftSpread <= edgeTolerance && leftSpread <= rightSpread) return LEFT
+        if (rightSpread <= edgeTolerance && rightSpread <= leftSpread) return RIGHT
         return CENTER
     }
 

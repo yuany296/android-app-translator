@@ -26,25 +26,36 @@ import kotlin.math.min
  *
  * 1. 用**元素级框**（不是行框）看间距；元素框先按墨迹收紧（回调由调用方提供，
  *    因为收紧需要 Bitmap，纯逻辑层不依赖 Android）。
- * 2. 同一行内：两个元素的横向/纵向间隙都超过 `0.45 × 较小边` 才断开；
- *    不同行：阈值放宽到 `0.85 × 较小边`（正常行距不能被拆）。
+ * 2. 间距阈值以**行高**（元素高度中位数）为单位，不再用元素边长：
+ *    同一视觉行只看横向间距，超过 `0.8 × 行高` 才断开；不同行只看纵向间距。
+ *    （2026-11-04 修正：以前用 `0.45 × 较小边` 且「任一方向超限就断开」，
+ *    正常韩文词距会把单字拆出去 —— 真机「내 | 일만 더 늘겠지.」。）
  * 3. 拆出的块带同一个 [TextBlock.splitGroupId]，`OcrBlockMergeRules` 不会再
  *    把它们合并回去；不同组仍按原规则走。
  * 4. 如果某个拆出的碎片被页面里另一个块**完全包含**（文本也是子串），直接丢掉，
  *    避免 ML Kit 把 `하앗` 拆成 `하` + `앗` 后重复翻译。
+ * 5. 碎片内部按**视觉行**拼文字（[ReadingOrder]），不用 ML Kit 的 `lineIndex` ——
+ *    同一视觉行里元素高度不同时 `lineIndex` 可能不同，按它拼会打乱词序。
  *
  * 纯 Kotlin，可 JVM 单测。
  */
 internal object MlKitDetachedClusterSplitter {
 
-    /** 同一行内元素断开的阈值（× 较小边）。正常词间距约 0.2~0.3。 */
-    const val SAME_LINE_GAP_RATIO = 0.45f
+    /** 同一视觉行判定：纵向重叠 ≥ 较小元素高度的这个比例。 */
+    const val SAME_ROW_OVERLAP_RATIO = 0.5f
 
-    /** 不同行元素断开的阈值（× 较小边）。正常行距约 0.2~0.6。 */
-    const val CROSS_LINE_GAP_RATIO = 0.85f
+    /**
+     * 同一视觉行内元素断开的阈值（× 行高）。
+     *
+     * 2026-11-04：以前是 `0.45 × 较小元素边长`。单字（真机 `내`）的边长只有二三十像素，
+     * 正常韩文词距就能超过它 —— 「내 | 일만 더 늘겠지.」被拆成两块，「내」单独译成
+     * 「我」贴在气泡中间（用户报「韩文单出来了」）。改成以**行高**为单位后：词距
+     * （约 0.3~0.6 字高）不拆，拟声词之间的大空隙（真机 `앗`/`쪽` 为 0.9 字高）才拆。
+     */
+    const val SAME_ROW_GAP_RATIO = 0.8f
 
-    /** 元素太小/太近时不值得拆。 */
-    const val MIN_GAP_PX = 6f
+    /** 不同视觉行元素断开的阈值（× 行高）。相邻行行距约 0.2~0.4，远小于它。 */
+    const val CROSS_ROW_GAP_RATIO = 0.8f
 
     /** 一个 block 最多拆成几段；超过说明判据可能误伤，放弃拆分。 */
     const val MAX_CLUSTERS = 4
@@ -52,8 +63,8 @@ internal object MlKitDetachedClusterSplitter {
     /** 块高超过元素中位高的这个倍数才值得做收紧 + 聚类。 */
     const val TRIGGER_HEIGHT_RATIO = 1.35f
 
-    /** 同一行内最大元素间隙超过中位边的这个倍数也触发。 */
-    const val TRIGGER_SAME_LINE_GAP_RATIO = 0.75f
+    /** 同一视觉行内最大元素间隙超过行高的这个倍数也触发。 */
+    const val TRIGGER_SAME_ROW_GAP_RATIO = 0.75f
 
     /** 「一个碎片被另一个块包含」的重叠比例。 */
     const val CONTAIN_OVERLAP_RATIO = 0.6f
@@ -106,7 +117,7 @@ internal object MlKitDetachedClusterSplitter {
         val rawMedianH = rawElements.map { it.height() }.sorted()[rawElements.size / 2]
         if (rawMedianW <= 1f || rawMedianH <= 1f) return null
         val trigger = (block.bottom - block.top) > rawMedianH * TRIGGER_HEIGHT_RATIO ||
-            maxSameLineGap(rawElements) > max(rawMedianW, rawMedianH) * TRIGGER_SAME_LINE_GAP_RATIO
+            maxSameRowGap(rawElements) > rawMedianH * TRIGGER_SAME_ROW_GAP_RATIO
         if (!trigger) return null
 
         val elements = rawElements.mapNotNull { element ->
@@ -115,6 +126,9 @@ internal object MlKitDetachedClusterSplitter {
         }
         if (elements.size < 2) return null
 
+        // 间距阈值以**行高**（元素高度中位数）为单位：韩文单字的边长和词距同量级，
+        // 用边长做单位会把正常词距当成大空隙（见 [SAME_ROW_GAP_RATIO] 的说明）。
+        val lineHeight = medianHeight(elements)
         val parent = IntArray(elements.size) { it }
 
         fun find(x: Int): Int {
@@ -134,7 +148,7 @@ internal object MlKitDetachedClusterSplitter {
 
         for (i in elements.indices) {
             for (j in (i + 1) until elements.size) {
-                if (shouldConnect(elements[i], elements[j])) union(i, j)
+                if (shouldConnect(elements[i], elements[j], lineHeight)) union(i, j)
             }
         }
 
@@ -150,27 +164,42 @@ internal object MlKitDetachedClusterSplitter {
         }
     }
 
-    private fun shouldConnect(a: TextElement, b: TextElement): Boolean {
-        val hGap = max(0f, max(a.left, b.left) - min(a.right, b.right))
-        val vGap = max(0f, max(a.top, b.top) - min(a.bottom, b.bottom))
-        if (hGap <= 0f && vGap <= 0f) return true
-        val scale = min(min(a.width(), a.height()), min(b.width(), b.height()))
-            .coerceAtLeast(1f)
-        val ratio = if (a.lineIndex == b.lineIndex) SAME_LINE_GAP_RATIO else CROSS_LINE_GAP_RATIO
-        val limit = max(MIN_GAP_PX, scale * ratio)
-        return hGap <= limit && vGap <= limit
+    /**
+     * 同一视觉行只看**横向**间距；不同行只看**纵向**间距。
+     *
+     * 为什么不同行不看横向：相邻行左右错位（缩进、居中、末行变短）是正常段落形态，
+     * 之前按「任一方向超限就断开」会把正常的两行对白拆开。
+     */
+    private fun shouldConnect(a: TextElement, b: TextElement, lineHeight: Float): Boolean {
+        val sameRow = verticalOverlapRatio(a, b) >= SAME_ROW_OVERLAP_RATIO
+        return if (sameRow) {
+            horizontalGap(a, b) <= lineHeight * SAME_ROW_GAP_RATIO
+        } else {
+            verticalGap(a, b) <= lineHeight * CROSS_ROW_GAP_RATIO
+        }
     }
 
-    private fun maxSameLineGap(elements: List<TextElement>): Float {
+    private fun verticalOverlapRatio(a: TextElement, b: TextElement): Float {
+        val overlap = min(a.bottom, b.bottom) - max(a.top, b.top)
+        if (overlap <= 0f) return 0f
+        return overlap / min(a.height(), b.height()).coerceAtLeast(1f)
+    }
+
+    private fun horizontalGap(a: TextElement, b: TextElement): Float =
+        max(0f, max(a.left, b.left) - min(a.right, b.right))
+
+    private fun verticalGap(a: TextElement, b: TextElement): Float =
+        max(0f, max(a.top, b.top) - min(a.bottom, b.bottom))
+
+    private fun medianHeight(elements: List<TextElement>): Float =
+        elements.map { it.height() }.sorted()[elements.size / 2].coerceAtLeast(1f)
+
+    private fun maxSameRowGap(elements: List<TextElement>): Float {
         var result = 0f
         for (i in elements.indices) {
             for (j in (i + 1) until elements.size) {
-                if (elements[i].lineIndex != elements[j].lineIndex) continue
-                val hGap = max(0f, max(elements[i].left, elements[j].left) -
-                    min(elements[i].right, elements[j].right))
-                val vGap = max(0f, max(elements[i].top, elements[j].top) -
-                    min(elements[i].bottom, elements[j].bottom))
-                result = max(result, max(hGap, vGap))
+                if (verticalOverlapRatio(elements[i], elements[j]) < SAME_ROW_OVERLAP_RATIO) continue
+                result = max(result, horizontalGap(elements[i], elements[j]))
             }
         }
         return result
@@ -183,10 +212,17 @@ internal object MlKitDetachedClusterSplitter {
         index: Int
     ): TextBlock {
         val vertical = boundsOf(group).let { box -> box.height() > box.width() * 1.2f }
-        val byLine = group.groupBy { it.lineIndex }
-            .toSortedMap()
-            .values
-            .map { line -> line.sortedBy { if (vertical) it.top else it.left } }
+        val byLine = if (vertical) {
+            group.groupBy { it.lineIndex }
+                .toSortedMap()
+                .values
+                .map { line -> line.sortedBy { it.top } }
+        } else {
+            // 2026-11-04：横排按**视觉行**分组，不再用 ML Kit 的 lineIndex ——
+            // 同一视觉行里元素高度不同时 lineIndex 可能不同，按它拼会把词序打乱
+            // （真机「더 늘겠지. 일만」）。
+            ReadingOrder.horizontalRows(group.map { ReadingOrder.of(it) })
+        }
         val text = byLine.joinToString(separator = "\n") { line ->
             joinLine(line, vertical)
         }

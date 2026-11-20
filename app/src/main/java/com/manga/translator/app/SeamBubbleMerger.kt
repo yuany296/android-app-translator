@@ -896,7 +896,17 @@ private fun pairScore(
     val mergedTop = min(upperBox.top, lowerBox.top)
     val mergedBottom = max(upperBox.bottom, lowerBox.bottom)
     val mergedHeight = mergedBottom - mergedTop
-    if (mergedHeight > config.maxCrossHeightPx) {
+    // 同容器（region_id 相同非空）= 区域检测器认定两块属于**同一个气泡**，
+    // 只是 OCR 拆成了两个框。2026-11-12（用户报「一个气泡被拆成两句」）：
+    // 多行气泡跨缝时上半在本图、下半整块在条带里（dropped_tail 还给下一张），
+    // 高度上限（条带+1行）必然拒绝合并 → 一句台词在两张图上各翻半句。
+    // 容器证据下把上限放大一倍（≈条带×2+2行）；无容器证据的块仍按原上限，
+    // 「整幅场景框误配」（2026-10-03 收紧的历史事故）不会复发。
+    val upperRegionId = upper.bubble.regionId?.trim().orEmpty()
+    val lowerRegionId = lower.bubble.regionId?.trim().orEmpty()
+    val sameContainer = upperRegionId.isNotEmpty() && upperRegionId == lowerRegionId
+    val crossHeightLimit = if (sameContainer) config.maxCrossHeightPx * 2f else config.maxCrossHeightPx
+    if (mergedHeight > crossHeightLimit) {
         // 高字/大字 SFX 例外（参考 seamLineFitsComposite，2026-10-27）：
         // 框比 maxCrossHeight 高但**严格内缩**（不贴画布上下边、不占满整高）时，
         // 仍可当作有效单行跨缝行。只对单行块生效，多行气泡/整幅场景框照旧拒绝。
@@ -918,9 +928,6 @@ private fun pairScore(
     // 容器内换行可以以句末标点结束，仍然允许配对。
     val gapThreshold = max(2f, min(upperBox.height, lowerBox.height) * 0.25f)
     if (SeamTuning.endsSentence(upperText) && gap > gapThreshold) {
-        val upperRegion = upper.bubble.regionId?.trim().orEmpty()
-        val lowerRegion = lower.bubble.regionId?.trim().orEmpty()
-        val sameContainer = upperRegion.isNotEmpty() && upperRegion == lowerRegion
         if (!sameContainer) return null
     }
 

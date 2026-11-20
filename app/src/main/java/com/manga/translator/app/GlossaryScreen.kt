@@ -1,4 +1,4 @@
-﻿package com.manga.translator.app
+package com.manga.translator.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -1104,7 +1104,7 @@ fun GlossaryCollectionScreen(
     collection: String,
     entries: List<GlossaryEntry>,
     onBack: () -> Unit,
-    onAdd: (String, String) -> Boolean,
+    onAdd: (String, String, String) -> Boolean,
     onRename: (String, String, String) -> Boolean,
     onUpdate: (String, String) -> Boolean,
     onRemove: (String) -> Unit,
@@ -1123,6 +1123,8 @@ fun GlossaryCollectionScreen(
     var adding by remember { mutableStateOf(false) }
     var addSourceDraft by remember { mutableStateOf("") }
     var addTargetDraft by remember { mutableStateOf("") }
+    // 备注（2026-11-12）：可选，给翻译模型的性别/称谓等提示。
+    var addNoteDraft by remember { mutableStateOf("") }
     var addError by remember { mutableStateOf<String?>(null) }
     val addSourceFocus = remember { FocusRequester() }
     var batchMode by remember { mutableStateOf(false) }
@@ -1182,6 +1184,7 @@ fun GlossaryCollectionScreen(
         adding = true
         addSourceDraft = ""
         addTargetDraft = ""
+        addNoteDraft = ""
         addError = null
     }
 
@@ -1189,6 +1192,7 @@ fun GlossaryCollectionScreen(
         adding = false
         addSourceDraft = ""
         addTargetDraft = ""
+        addNoteDraft = ""
         addError = null
         focusManager.clearFocus()
         keyboardController?.hide()
@@ -1197,13 +1201,14 @@ fun GlossaryCollectionScreen(
     fun submitAdd(): Boolean {
         val source = addSourceDraft.trim()
         val target = addTargetDraft.trim()
+        val note = addNoteDraft.trim()
         val block = GlossaryAddPolicy.block(source, target, existingSources)
         val blockMessage = GlossaryAddPolicy.message(block)
         if (blockMessage != null) {
             addError = blockMessage
             return false
         }
-        return if (onAdd(source, target)) {
+        return if (onAdd(source, target, note)) {
             closeAddForm()
             // 搜索过滤还没清时，新条目可能直接被滤掉（看起来像没加上），所以成功后回到全量列表。
             if (query.isNotBlank()) query = ""
@@ -1357,7 +1362,7 @@ fun GlossaryCollectionScreen(
                             return@items
                         }
                         SwipeRevealRow(onDelete = { onRemove(entry.source) }) {
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .background(
@@ -1367,6 +1372,10 @@ fun GlossaryCollectionScreen(
                                             Color.Transparent
                                         }
                                     )
+                            ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
                                     .padding(vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -1473,6 +1482,23 @@ fun GlossaryCollectionScreen(
                                     )
                                 }
                             }
+                            // 备注（2026-11-12）：浅色小标签独立成行，与原文/译文行
+                            // 视觉分离（用户反馈「太挤、排版不好看」）；编辑态不打扰。
+                            if (entry.note.isNotEmpty() && !editingSource && !editingTarget) {
+                                androidx.compose.material3.Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    shape = MaterialTheme.shapes.small,
+                                    modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
+                                ) {
+                                    Text(
+                                        text = "备注 · ${entry.note}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            }
                         }
                         HorizontalDivider()
                     }
@@ -1494,6 +1520,7 @@ fun GlossaryCollectionScreen(
         AddGlossaryEntryDialog(
             source = addSourceDraft,
             target = addTargetDraft,
+            note = addNoteDraft,
             error = addError,
             isSourceError = addFieldBlock == GlossaryAddPolicy.Block.BLANK_SOURCE ||
                 addFieldBlock == GlossaryAddPolicy.Block.DUPLICATE,
@@ -1507,6 +1534,7 @@ fun GlossaryCollectionScreen(
                 addTargetDraft = it
                 addError = null
             },
+            onNoteChange = { addNoteDraft = it },
             onSubmit = { submitAdd() },
             onDismiss = { closeAddForm() }
         )
@@ -1546,12 +1574,14 @@ fun GlossaryCollectionScreen(
 private fun AddGlossaryEntryDialog(
     source: String,
     target: String,
+    note: String,
     error: String?,
     isSourceError: Boolean,
     isTargetError: Boolean,
     sourceFocus: FocusRequester,
     onSourceChange: (String) -> Unit,
     onTargetChange: (String) -> Unit,
+    onNoteChange: (String) -> Unit,
     onSubmit: () -> Boolean,
     onDismiss: () -> Unit
 ) {
@@ -1588,6 +1618,16 @@ private fun AddGlossaryEntryDialog(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     isError = isTargetError,
+                    keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = ImeAction.Next)
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = note,
+                    onValueChange = onNoteChange,
+                    label = { Text("备注（可选）") },
+                    supportingText = { Text("给翻译模型的提示，如：女 / 男主，称 李君") },
+                    modifier = Modifier.fillMaxWidth(),
+                    singleLine = true,
                     keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(imeAction = ImeAction.Done),
                     keyboardActions = androidx.compose.foundation.text.KeyboardActions(
                         onDone = { onSubmit() }

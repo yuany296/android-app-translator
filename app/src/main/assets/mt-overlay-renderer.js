@@ -32,10 +32,41 @@
   var FONT_ABS_MIN = 8;
   var FONT_BASE_RATIO = 0.78;          // 拿不到原字高时：起点 = 框高 × 0.78
   var FONT_BINARY_STEPS = 9;
-  var FONT_SAFETY = 0.96;              // 横排安全系数
+  var FONT_SAFETY = 1.0;               // 横排安全系数（2026-11-20 用户口径定稿，见下）
   var FONT_SAFETY_VERTICAL = 0.92;
+  /**
+   * 字号口径定稿（2026-11-20 用户逐字确认）：
+   *
+   * > 「字高 × 1.08 是可以的，看上去和原字号差不多了。」
+   *
+   * 所以横排最终字号 = **原文单行字高 × 1.08**，不再额外乘安全系数 ——
+   * 原来的 0.96 把净效果压到 1.037，用户看到的就是「有点小」。二分本身就在测真实溢出，
+   * 少这 4% 不会溢出，只会让最后一行更贴近框边，正是想要的效果。
+   * 竖排保持 0.92（竖排的字宽口径另有松弛，用户未反馈过，不动）。
+   */
   var FONT_ORIGINAL_SCALE = 1.08;      // 原字高 ×1.08 = 起点/上限
   var FONT_CACHE_MAX = 600;
+  /**
+   * 「守住原文行数」的字号下限，相对**放开行数能拿到的字号**。
+   *
+   * ⚠️ 0.60 → **0.90**（2026-11-20 晚，用户：「但是字号也有问题啊」「不能直接用原字号吗」）。
+   *
+   * 这个旋钮的代价一直被低估：为了让译文折成和原文一样的行数，字号可以被砍到放开方案的
+   * **六折**。模拟器实测就是它 —— 原文 3 行、译文被压到 60%，用户看到的就是「字小」。
+   * 行数是「观感」，字号是「可读性」；两者冲突时 **字号优先**，行数允许差一行。
+   * 0.90 = 只有为守行数付出的字号代价 ≤10% 才让路，否则宁可多一行。
+   *
+   * 与 Kotlin 链路 `BubbleLineLimit.STRICT_SIZE_KEEP_RATIO` 同口径同值。
+   */
+  var LINE_KEEP_RATIO = 0.90;
+  /** 短译文（去空白 ≤6 字）同口径：短句也不许为凑行数把字号砍小。 */
+  var LINE_KEEP_RATIO_SHORT = 0.90;
+
+  /** 短译文判定：去空白后的字符数 ≤ 6（净化。=3 算短；别那么死板嘛。=7 不算）。 */
+  function isShortTranslation(text) {
+    var units = String(text || "").replace(/\s+/g, "");
+    return units.length > 0 && units.length <= 6;
+  }
   var STROKE_RATIO = 0.085;            // 描边宽 = 字号 × 0.085，clamp [1.8, 4.2]
   var COVER_TILT_TOLERANCE_DEG = 0.5;
   /**
@@ -461,12 +492,16 @@
     ".mt-bubble{position:absolute;box-sizing:border-box;max-width:none;max-height:none;",
     "display:flex;flex-direction:column;align-items:center;justify-content:center;",
     "font-family:\"Source Han Sans SC\",\"Noto Sans SC\",\"Noto Sans CJK SC\",sans-serif;",
-    "font-weight:var(--mt-font-weight,500);border-radius:0.36em;padding:0.12em 0.34em;",
+    "font-weight:var(--mt-font-weight,500);border-radius:0.36em;padding:0.12em 0.15em;",
     "overflow:visible;cursor:pointer;user-select:none;pointer-events:auto;isolation:isolate;",
     "color:var(--mt-text-color,#111827);--mt-stroke-width:2px;--mt-base-transform:none;",
     "transform:var(--mt-base-transform);transition:opacity 0.15s ease;}",
     ".mt-bubble-content{display:block;width:100%;font-family:inherit;font-size:inherit;font-weight:inherit;",
-    "color:inherit;text-align:center;white-space:pre-line;line-height:1.18;letter-spacing:normal;",
+    // 行高 = **原文行距**（2026-11-20 用户「这个行距不是定值吧」）：以前这里是写死的
+    // 1.48，对每一页每一条气泡都一样。现在宿主逐气泡实测「原文行距 ÷ 原文单行字高」
+    // 下发 → JS 换算成 `--mt-line-height` 挂到节点上（见 resolveSourceLineHeight）；
+    // 没量到（单行气泡）时退回 1.25 = 模拟器上 6 条多行气泡实测值的中位数。
+    "color:inherit;text-align:center;white-space:pre-line;line-height:var(--mt-line-height,1.25);letter-spacing:normal;",
     "margin:0;padding:0;word-break:break-word;}",
     ".mt-bubble.mt-jp-vertical .mt-bubble-content{white-space:normal;line-height:1.34;}",
     ".mt-bubble.mt-jp-vertical{writing-mode:vertical-rl;text-orientation:upright;white-space:normal;",
@@ -678,7 +713,7 @@
   // ---------------------------------------------------------------------------
 
   /** 行首不能出现的收尾标点（会挂在前一行末尾）。 */
-  var BREAK_CLOSING_PUNCT = /[。，、！？；：）］｝」』〉》’”…‥・,!?;:)\]}]/;
+  var BREAK_CLOSING_PUNCT = /[。，、！？；：）］｝」』〉》’”…‥・,!?;:)\]}'"]/;
   /** 行尾不能出现的开引/开括号（会挂到下一行开头）。 */
   var BREAK_OPENING_PUNCT = /[（［｛「『〈《“‘〔【(\[{]/;
   /** 断点落在标点之后是「自然断点」：给折扣，优先在标点后断行。 */
@@ -694,8 +729,16 @@
   var BREAK_OVERFLOW_FLAT = 400;
   /** 均衡断行最多支持几行（与字符数 DP 的上限一致）。 */
   var BREAK_MAX_LINES = 8;
-  /** `.mt-bubble` 的水平内边距（em，见 OVERLAY_CSS 的 padding:0.12em 0.34em）。 */
-  var BUBBLE_PADDING_X_EM = 0.34;
+  /**
+   * `.mt-bubble` 的水平内边距（em，见 OVERLAY_CSS 的 `padding:0.12em 0.15em`）。
+   *
+   * 0.34 → 0.15（2026-11-20）：排版框的宽度现在**就是原文字形框**（见
+   * `WebtoonImageTranslator.LAYOUT_FIT_MAX_WIDTH_RATIO`），原文字符宽度已经含在框里，
+   * 再挖 0.34em×2 的边距等于白丢 0.68 个字位 —— 3 行的译文就因此多折成 4 行，
+   * 用户口径是「行数尽量和原图一样」。译文比原文字号大 8%，本来就多占 8% 宽度，
+   * 边距必须让位给字位。
+   */
+  var BUBBLE_PADDING_X_EM = 0.15;
   /** CJK 字符判定（含假名/谚文），用于「超宽单元拆字」。 */
   var CJK_CHAR_RE = /[\u3400-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
 
@@ -807,22 +850,133 @@
     return lines;
   }
 
+  /** `dataset` 里的原文行宽（逗号分隔）→ 数值数组；坏值返回 null。 */
+  function parseLineWidthRatios(value) {
+    var text = String(value || "").trim();
+    if (!text) return null;
+    var parts = text.split(",");
+    var values = [];
+    for (var i = 0; i < parts.length; i += 1) {
+      var number = Number(parts[i]);
+      if (!isFinite(number) || number <= 0) return null;
+      values.push(number);
+    }
+    return values.length ? values : null;
+  }
+
+  /** 原文行宽比例是否可用（长度必须 = 行数，且都 > 0）。 */
+  function sanitizeLineWidthRatios(values, lines) {
+    if (!values || !values.length || values.length !== lines || lines <= 1) return null;
+    var sum = 0;
+    for (var i = 0; i < values.length; i += 1) {
+      var value = Number(values[i]);
+      if (!isFinite(value) || value <= 0) return null;
+      sum += value;
+    }
+    return sum > 0 ? values : null;
+  }
+
   /**
-   * 动态规划断行（纯函数，可单测）：把 [units] 断成恰好 [lineCount] 行。
+   * 劣质比例守卫（2026-11-19，与 Kotlin BalancedLineBreaker.hasFeasibleTargets 同权重）：
+   * OCR 在光晕/描边字上经常多切出窄条行框，宽度比例里会混进「只装得下一两个字」的
+   * 细条 —— DP 代价是像素平方级，为贴目标会把一两个字硬挤成一行（真机案例：
+   * 「别说搏斗的痕迹，连逃跑的痕迹都没有。」的「连」孤行）。任一行目标宽度装不下
+   * 1.5 个平均单元，整组比例放弃，退回贪心 + 末行孤字修正。
+   */
+  function hasFeasibleLineTargets(ratios, widths) {
+    if (!ratios || !ratios.length || !widths || !widths.length) return false;
+    var total = 0;
+    for (var i = 0; i < widths.length; i += 1) total += widths[i];
+    var ratioSum = 0;
+    for (var r = 0; r < ratios.length; r += 1) ratioSum += Number(ratios[r]);
+    if (!(total > 0) || !(ratioSum > 0)) return false;
+    var minTarget = (total / widths.length) * 1.5;
+    for (var t = 0; t < ratios.length; t += 1) {
+      if (total * Number(ratios[t]) / ratioSum < minTarget) return false;
+    }
+    return true;
+  }
+
+  /**
+   * 贪心填行 + **末行孤字修正**（纯函数）：每行填到可用宽度，末行只有 1~2 个单元时
+   * 从上一行挪一个下来（挪完不超宽才挪）。行数必须正好 [lines]，否则返回 null。
    *
-   * 代价 = Σ(行宽 − 目标行宽)² + 单单元成行罚 + 末行过短罚 + 超宽重罚
-   *        − 标点后断行折扣（≥0）+ 行首收尾标点/行尾开括号重罚。
+   * 2026-11-04 用户：「排版太均匀，不好看」。固定总宽时 DP 的 Σ(行宽 − 目标)²
+   * 最优解就是等宽 —— 所以要有一条真正参差的路径。
+   */
+  function greedyWithOrphanFix(units, widths, lines, maxWidthPx) {
+    var rows = [];
+    var current = [];
+    var used = 0;
+    for (var i = 0; i < units.length; i += 1) {
+      var width = widths[i];
+      if (used > 0 && used + width > maxWidthPx) {
+        rows.push(current);
+        current = [];
+        used = 0;
+      }
+      current.push(i);
+      used += width;
+    }
+    if (current.length) rows.push(current);
+    if (rows.length !== lines) return null;
+    var last = rows[rows.length - 1];
+    if (rows.length >= 2 && last.length <= 2) {
+      var previous = rows[rows.length - 2];
+      if (previous.length >= 2) {
+        var moved = previous[previous.length - 1];
+        var lastWidth = widths[moved];
+        for (var j = 0; j < last.length; j += 1) lastWidth += widths[last[j]];
+        if (lastWidth <= maxWidthPx) {
+          previous.pop();
+          last.unshift(moved);
+        }
+      }
+    }
+    return rows.map(function (row) {
+      var text = "";
+      row.forEach(function (index) {
+        text += units[index].text + (units[index].sepAfter || "");
+      });
+      return text.replace(/\s+$/, "");
+    });
+  }
+
+  /**
+   * 断行（纯函数，可单测）：把 [units] 断成恰好 [lineCount] 行。
+   *
+   * - 给了原文行宽比例 [lineWidthRatios]：DP 的每行目标宽度按比例分配，
+   *   译文模仿原文的「短-长-中」形状；
+   * - 没给：**贪心 + 末行孤字修正**；贪心凑不出目标行数时退回等分 DP（老行为兜底）。
+   *
+   * DP 代价 = Σ(行宽 − 目标行宽)² + 单单元成行罚 + 末行过短罚 + 超宽重罚
+   *          − 标点后断行折扣（≥0）+ 行首收尾标点/行尾开括号重罚。
    * 无解（装不下、单元数不够）返回 null —— 调用方保持原文本，不赌。
    */
-  function breakBalancedLines(units, widths, lineCount, maxWidthPx) {
+  function breakBalancedLines(units, widths, lineCount, maxWidthPx, lineWidthRatios) {
     var n = units.length;
     var lines = Math.max(1, Math.min(BREAK_MAX_LINES, Math.round(Number(lineCount) || 1)));
     if (n === 0 || lines <= 1 || n < lines) return null;
+    var ratios = sanitizeLineWidthRatios(lineWidthRatios, lines);
+    if (ratios && !hasFeasibleLineTargets(ratios, widths)) ratios = null;
+    if (!ratios) {
+      var greedy = greedyWithOrphanFix(units, widths, lines, maxWidthPx);
+      if (greedy) return greedy;
+    }
     var prefix = new Array(n + 1);
     prefix[0] = 0;
     for (var i = 0; i < n; i += 1) prefix[i + 1] = prefix[i] + widths[i];
     var total = prefix[n];
-    var target = total / lines;
+    var ratioSum = 0;
+    if (ratios) {
+      for (var r = 0; r < ratios.length; r += 1) ratioSum += Number(ratios[r]);
+    }
+    var targets = new Array(lines);
+    for (var t = 0; t < lines; t += 1) {
+      targets[t] = ratios && ratioSum > 0
+        ? Math.min(maxWidthPx, Math.max(1, total * Number(ratios[t]) / ratioSum))
+        : total / lines;
+    }
     var INF = 1e12;
 
     var cost = [];
@@ -841,6 +995,7 @@
           var previous = cost[line - 1][start];
           if (previous >= INF) continue;
           var width = prefix[end] - prefix[start];
+          var target = targets[line - 1];
           var lineCost = previous + Math.pow(width - target, 2);
           if (width > maxWidthPx) {
             lineCost += Math.pow(width - maxWidthPx, 2) * BREAK_OVERFLOW_WEIGHT + BREAK_OVERFLOW_FLAT;
@@ -902,7 +1057,7 @@
    * @param {function(string):Array} [tokenize] 分词（测试可注入）
    * @returns {string|null} 断好的文本；不行返回 null（调用方保持原文本）
    */
-  function formatBalancedLines(text, lineCount, maxWidthPx, measure, tokenize) {
+  function formatBalancedLines(text, lineCount, maxWidthPx, measure, tokenize, lineWidthRatios) {
     var raw = String(text || "").replace(/\s+/g, " ").trim();
     var lines = Math.round(Number(lineCount) || 0);
     if (!raw || lines <= 1 || lines > BREAK_MAX_LINES || raw.indexOf("\n") >= 0) return null;
@@ -910,13 +1065,75 @@
     var units = (tokenize || segmentTextForBreaking)(raw);
     if (!units || units.length <= lines) return null;
     units = splitOverwideUnits(units, maxWidthPx, measure);
-    var rows = breakBalancedLines(units, unitWidths(units, measure), lines, maxWidthPx);
+    var rows = breakBalancedLines(
+      units,
+      unitWidths(units, measure),
+      lines,
+      maxWidthPx,
+      lineWidthRatios
+    );
     if (!rows) return null;
     return rows.join("\n");
   }
 
   /** canvas 测量缓存（同一字号只用一套 font 串）。 */
   var measureCanvasContext = null;
+
+  /**
+   * bg=none（旁白/拟声词）的横向裕量。
+   *
+   * ⚠️ 1.25 → **1.0**（2026-11-20 用户口径）：「**旁白就尽量收紧**」。
+   *
+   * 历史：2026-11-19 因为 ML Kit 对光晕/描边字的框宽量偏小（≈84%），设了 25% 裕量，
+   * 让文字可以溢出到补片两侧。代价是折行位置被放宽 —— 模拟器现场那条旁白
+   * 原文 3 行「전투 흔적은 고사하고 / 도주의 흔적조차 / 없다.」被排成 2 行，
+   * 用户：「这个旁白就感觉没有收紧，行数也不一样」。
+   *
+   * 现在 1.0：拟合宽度 = 框宽本身，内容层 100% 宽、左右 margin 0（依然是严格居中）。
+   * 旁白没有气泡可以借空间，收紧 + 行数对齐原文优先于「不让字变小」。
+   */
+  var FIT_NONE_WIDTH_SLACK = 1.0;
+  /** 旁白均分断行时的宽度余量：抵消 canvas 量宽与 DOM 排版的「一字」误差。 */
+  var NARRATION_BREAK_SAFETY = 0.94;
+
+  // ---------------------------------------------------------------------------
+  // 行距（2026-11-20 用户「这个行距不是定值吧」）
+  //
+  // 在此之前行距是**一个**写死的 CSS 常量：`.mt-bubble-content{line-height:1.48}`，
+  // 整本书每一页每一条气泡都一个值。用户看出来了 —— 原文的行距/字高比例随作品和字号
+  // 变，写死必然「有的对、有的挤、有的松」。
+  //
+  // 现在宿主逐气泡实测「原文行距 ÷ 原文单行字高」下发（`line_spacing_ratio`），
+  // 这里直接当 CSS 行距乘数用。为什么可以直接用：
+  //   译文字号 F = 1.08 × 原文字高，CSS 行距 = F × line-height，
+  //   要让「译文的行距 / 原文字高」也等于 1.08 × 原文比例 ⇒ line-height = 原文比例。
+  // 真机核对（模拟器韩漫页，6 条气泡）：原文 1.03 / 1.22 / 1.23 / 1.25 / 1.25 / 1.33，
+  // 旧常量 1.48 让 4 行的块比原文高 19%，高度约束又反过来把字号压到 76% ——
+  // 用户看到的「行距不对」和「字号小了」是同一个根因。
+  // ---------------------------------------------------------------------------
+  /** 没量到原文行距时的默认行距乘数 = 上面那批实测的中位数。 */
+  var DEFAULT_LINE_HEIGHT = 1.25;
+  var LINE_HEIGHT_MIN = 0.95;
+  var LINE_HEIGHT_MAX = 1.90;
+
+  /**
+   * 原文「行距 ÷ 字高」→ CSS `line-height` 乘数（纯函数，可单测）。
+   *
+   * @param {number} ratio 宿主实测值；0 / 非法 / 离谱 → 返回 [DEFAULT_LINE_HEIGHT]。
+   */
+  function resolveSourceLineHeight(ratio) {
+    var value = Number(ratio);
+    if (!(value > 0) || !isFinite(value)) return DEFAULT_LINE_HEIGHT;
+    if (value < LINE_HEIGHT_MIN) return LINE_HEIGHT_MIN;
+    if (value > LINE_HEIGHT_MAX) return LINE_HEIGHT_MAX;
+    return Math.round(value * 100) / 100;
+  }
+
+  /** 节点当前生效的行距乘数（没设过就是默认值；用于量行数时折算行高）。 */
+  function nodeLineHeight(node) {
+    var raw = node && node.style ? parseFloat(node.style.getPropertyValue("--mt-line-height")) : 0;
+    return raw > 0 ? raw : DEFAULT_LINE_HEIGHT;
+  }
 
   /**
    * 文本宽度测量（px）。canvas `measureText` 优先；不可用时按字宽估算兜底
@@ -940,7 +1157,21 @@
           // 拿不到就用默认字体族（宽度略有出入，不影响断点决策的大局）。
         }
         measureCanvasContext.font = weight + " " + fontSizePx + "px " + family;
-        return Number(measureCanvasContext.measureText(value).width) || 0;
+        var measured = Number(measureCanvasContext.measureText(value).width) || 0;
+        // halt 标点挤压修正（2026-11-19）：canvas 的 font 简写带不上
+        // fontFeatureSettings，居中节点渲染时全角标点按半宽（halt），canvas 却按
+        // 全宽测 —— 每个全角标点多算 0.5em，短句（真机：「净化。」）被宽度约束
+        // 压小一号。node 的 computed style 里带 halt 时按半宽扣回。
+        try {
+          var mStyle = node && typeof getComputedStyle === "function" ? getComputedStyle(node) : null;
+          if (mStyle && String(mStyle.fontFeatureSettings || "").indexOf("halt") >= 0) {
+            var punctCount = (value.match(/[。，、！？；：…‥]/g) || []).length;
+            measured -= punctCount * 0.5 * fontSizePx;
+          }
+        } catch (haltErr) {
+          // 修正失败按全宽算（保守，只会偏小字号不会溢出）。
+        }
+        return measured > 0 ? measured : 0;
       }
     } catch (err) {
       measureCanvasContext = null;
@@ -974,13 +1205,44 @@
     var current = String(content.textContent || "");
     var lineCount = countGreedyLines(current, contentWidth, measure);
     if (lineCount <= 1) return;
-    var formatted = formatBalancedLines(raw, lineCount, contentWidth, measure);
-    if (!formatted || formatted === current) return;
-    if (countGreedyLines(formatted, contentWidth, measure) !== lineCount) return;
-    content.textContent = formatted;
+    // 有原文逐行宽度就按原文形状分配目标行宽；没有走贪心（不再拉平成一样宽）。
+    var lineWidths = parseLineWidthRatios(node.dataset.sourceLineWidths);
+
+    // 渲染后校验（2026-11-19）：canvas measureText 与 DOM 实际排版存在 1 字级误差
+    // （回退字体/字形成形差异），重排好的行放进真实盒子可能**再被软换行** ——
+    // 真机案例：重排出「别说搏斗的痕迹，就|连逃跑的痕迹都|没有。」3 行，首行实际
+    // 超宽 1 字，「就」被浏览器挤下来单占一行（用户看到的孤字）。设进 DOM 后量
+    // 实际渲染行数，超了就按 88% 内容宽收缩重排一次，仍超则回滚贪心排版。
+    // （Kotlin 链路用 StaticLayout/Paint 测宽与渲染同引擎，不存在此误差，无需校验。）
+    var contentStyle = typeof getComputedStyle === "function" ? getComputedStyle(content) : null;
+    var lineHeightPx = contentStyle ? parseFloat(contentStyle.lineHeight) || 0 : 0;
+    function renderedLineCount() {
+      if (!(lineHeightPx > 0)) return lineCount;
+      var padY = (parseFloat(contentStyle.paddingTop) || 0) + (parseFloat(contentStyle.paddingBottom) || 0);
+      return Math.max(1, Math.round((content.scrollHeight - padY) / lineHeightPx));
+    }
+    function tryApply(width) {
+      var candidate = formatBalancedLines(raw, lineCount, width, measure, null, lineWidths);
+      if (!candidate || candidate === current) return false;
+      if (countGreedyLines(candidate, width, measure) !== lineCount) return false;
+      content.textContent = candidate;
+      return renderedLineCount() <= lineCount;
+    }
+
+    var appliedWidth = contentWidth;
+    if (!tryApply(contentWidth)) {
+      content.textContent = current;
+      var shrunkWidth = Math.max(8, Math.floor(contentWidth * 0.88));
+      if (!tryApply(shrunkWidth)) {
+        content.textContent = current;
+        return;
+      }
+      appliedWidth = shrunkWidth;
+    }
     console.log(
       "MTBREAK rebalance bubble=" + (node.dataset.mtLayer || node.dataset.index || "?") +
-        " lines=" + lineCount + " text=" + formatted.replace(/\n/g, "⏎").slice(0, 40)
+        " lines=" + lineCount + " width=" + Math.round(appliedWidth) +
+        " text=" + String(content.textContent).replace(/\n/g, "⏎").slice(0, 40)
     );
   }
 
@@ -1452,7 +1714,21 @@
     node.dataset.original = originalText;
     node.dataset.translated = translatedText;
     node.dataset.sourceLineCount = String(Math.max(1, Math.round(Number(bubble.source_line_count) || 1)));
+    // 原文逐行宽度（百分比，按行序）：重排时按它分配目标行宽，模仿原文形状。
+    node.dataset.sourceLineWidths = Array.isArray(bubble.source_line_widths)
+      ? bubble.source_line_widths.map(function (value) { return Number(value) || 0; }).join(",")
+      : "";
     node.dataset.sourceFontHeightPercent = String(Number(bubble.font_height_percent) || 0);
+    // 排版宽度上限（原图百分比宽，0 = 不放宽）：只在「原字号 × 原文行数放不下」时才用，
+    // 且只用刚好够的那一档（2026-11-20 用户口径），见 widenBubbleForSourceLines。
+    node.dataset.maxFitWidthPercent = String(Number(bubble.max_fit_width_percent) || 0);
+    // 行距跟原文走（2026-11-20 用户「这个行距不是定值吧」）：宿主实测的
+    // 「原文行距 ÷ 原文单行字高」→ CSS 行距乘数。走 CSS 自定义属性而不是给
+    // .mt-bubble-content 加 inline style，是为了让字号拟合的**探针**也能拿到同一个值
+    // （探针只复制 class 与几个自定义属性，复制不了 inline style）。
+    var sourceLineSpacing = Number(bubble.line_spacing_ratio) || 0;
+    node.dataset.sourceLineSpacing = String(sourceLineSpacing);
+    node.style.setProperty("--mt-line-height", String(resolveSourceLineHeight(sourceLineSpacing)));
     node.dataset.fixedFontPercent = String(Number(bubble.fixed_font_percent) || 0);
     node.dataset.wPercent = String(box.w);
     node.dataset.hPercent = String(box.h);
@@ -1510,6 +1786,47 @@
       probe.scrollWidth > probe.clientWidth + 0.5;
   }
 
+  /**
+   * 探针当前的实际渲染行数（2026-11-20，行数守卫用）。
+   *
+   * `.mt-bubble-content` 的 line-height 是 `var(--mt-line-height,1.25)` 乘数，computed
+   * style 会解析成 px 值，直接按它折算；拿不到 computed style 时退回
+   * 字号 × [nodeLineHeight]（跟着该气泡的原文行距走，不能写死）。内容层 padding 为 0
+   * （padding 在 .mt-bubble 上），保守起见仍扣掉它，口径与 rebalanceTextNode 的
+   * renderedLineCount 一致。
+   */
+  function probeLineCount(probe) {
+    var inner = probe.firstElementChild || probe.firstChild;
+    if (!inner) return 1;
+    var lineHeight = 0;
+    var padY = 0;
+    try {
+      if (typeof getComputedStyle === "function") {
+        var style = getComputedStyle(inner);
+        lineHeight = parseFloat(style && style.lineHeight) || 0;
+        padY = (parseFloat(style && style.paddingTop) || 0) + (parseFloat(style && style.paddingBottom) || 0);
+      }
+    } catch (err) {
+      lineHeight = 0;
+    }
+    if (!(lineHeight > 0)) {
+      var fontSize = parseFloat(probe.style.fontSize);
+      lineHeight = fontSize > 0 ? fontSize * nodeLineHeight(probe) : 0;
+    }
+    if (!(lineHeight > 0)) return 1;
+    return Math.max(1, Math.round((inner.scrollHeight - padY) / lineHeight));
+  }
+
+  /**
+   * 行数守卫的决策（纯函数，可单测，2026-11-20）：strict 字号能守住原文行数
+   * （> 0 且 ≥ 放开行数字号 × keep ratio）才守；否则放开行数换大字号。
+   * 短译文（≤6 字）下限放宽到 0.55 —— 一行塞得下就塞。
+   */
+  function keepStrictLineCount(strictSize, looseSize, shortText) {
+    var ratio = shortText ? LINE_KEEP_RATIO_SHORT : LINE_KEEP_RATIO;
+    return strictSize > 0 && strictSize >= looseSize * ratio;
+  }
+
   function prepareMeasureProbe(node, width, height, text, fontSize) {
     resetOverflowExpansion(node);
     var probe = ensureMeasureProbe();
@@ -1519,6 +1836,11 @@
     var weight = node.style && node.style.getPropertyValue("--mt-font-weight");
     if (weight) probe.style.setProperty("--mt-font-weight", weight);
     else probe.style.removeProperty("--mt-font-weight");
+    // 行距也必须一致（2026-11-20）：探针决定字号拟合的溢出判定，行距不同 → 判定与
+    // 真实渲染不一致（节点按原文行距 1.75、探针按默认 1.25，拟合出的字号放进去就溢出）。
+    var lineHeightVar = node.style && node.style.getPropertyValue("--mt-line-height");
+    if (lineHeightVar) probe.style.setProperty("--mt-line-height", lineHeightVar);
+    else probe.style.removeProperty("--mt-line-height");
     probe.style.width = width + "px";
     probe.style.height = height + "px";
     probe.style.fontSize = fontSize + "px";
@@ -1529,6 +1851,188 @@
     inner.textContent = text;
     probe.appendChild(inner);
     return probe;
+  }
+
+  /**
+   * 对话泡「按需放宽」：只有放不下时才放宽，且只放宽到刚好放得下（2026-11-20 用户口径）。
+   *
+   * 用户原话：
+   * > 「对话泡直接被放宽到气泡框了。但是只有放不下的时候才进行放宽。如果原来的行数和
+   * >  字号是可以放下的话，就不需要放宽了。而且放宽也不能直接放宽到整个气泡框宽度，
+   * >  而是放宽到可以按照原来的行数可以放下。」
+   *
+   * 判据：
+   * - 基线宽 = 字形框宽（排版框现在就是字形框原样）；
+   * - 若在基线上「原字号」就能排进原文行数 → **一个像素都不放宽**；
+   * - 否则在 [基线宽, 气泡框宽] 上二分出**最小**的、能让行数回到原文行数的宽度。
+   *
+   * 为什么不用 Kotlin 侧算：宿主只有 StaticLayout（系统字体），而真正排版的是 WebView，
+   * 字体不同会差一个字宽 —— 这里的 canvas `measureText` 才和最终渲染同一套度量。
+   *
+   * @return 实际使用的框宽（px）；没有放宽时返回 0。
+   */
+  function widenBubbleForSourceLines(node, boxWidthPx, boxHeightPx, fontSizePx, imageWidthPx) {
+    if (!node || !node.dataset || !node.classList) return 0;
+    if (node.classList.contains("mt-jp-vertical")) return 0;
+    if (Number(node.dataset.fixedFontPercent) > 0) return 0;
+    var maxPercent = Number(node.dataset.maxFitWidthPercent) || 0;
+    if (!(maxPercent > 0) || !(imageWidthPx > 0)) return 0;
+    var sourceLines = Math.max(1, Math.round(Number(node.dataset.sourceLineCount) || 1));
+    if (sourceLines < 2) return 0;
+    var content = node.querySelector ? node.querySelector(".mt-bubble-content") : null;
+    if (!content) return 0;
+    var maxWidth = imageWidthPx * maxPercent / 100;
+    if (!(maxWidth > boxWidthPx + 1)) return 0;
+    var measure = function (text) { return measureTextPx(text, fontSizePx, node); };
+    var padW = 2 * BUBBLE_PADDING_X_EM * fontSizePx;
+    var text = String(content.textContent || "");
+    function contentWidthFor(boxWidth) {
+      return Math.max(8, boxWidth - padW);
+    }
+    function linesAt(boxWidth) {
+      return countGreedyLines(text, contentWidthFor(boxWidth), measure);
+    }
+    if (linesAt(boxWidthPx) <= sourceLines) return 0;
+    var lo = boxWidthPx;
+    var hi = maxWidth;
+    var best = 0;
+    for (var step = 0; step < 8; step += 1) {
+      var mid = (lo + hi) / 2;
+      if (linesAt(mid) <= sourceLines) {
+        best = mid;
+        hi = mid;
+      } else {
+        lo = mid;
+      }
+    }
+    if (!(best > 0)) return 0;
+    var wPercent = Number(node.dataset.wPercent) || 0;
+    if (!(wPercent > 0)) return 0;
+    node.style.width = (wPercent * best / boxWidthPx).toFixed(3) + "%";
+    console.log(
+      "MTWIDEN bubble=" + (node.dataset.mtLayer || node.dataset.index || "?") +
+        " srcLines=" + sourceLines +
+        " width=" + Math.round(best) + "/" + Math.round(boxWidthPx) +
+        " cap=" + Math.round(maxWidth) + " text=" + text.slice(0, 16)
+    );
+    return best;
+  }
+
+  /**
+   * 旁白「按原行数重排」（2026-11-20 用户口径）。
+   *
+   * 用户原话：「旁白就尽量收紧」「这里这个旁白就感觉没有收紧，行数也不一样」。
+   *
+   * 现象：旁白画在插画上、没有气泡可以参照，译文比原文短就会自己并成更少的行
+   * （现场：韩文 3 行「전투 흔적은 고사하고 / 도주의 흔적조차 / 없다.」→ 中文 2 行），
+   * 整块看着反而比原文松。
+   *
+   * 打法：**字号不动、框宽不动**，只把译文重新**均分**成原文的行数
+   * （`formatBalancedLines`；有原文逐行宽比例时按原图的行形分配，例如末行本来就短）。
+   *
+   * 为什么不是「把框压窄逼它折行」：实测那样只会把末尾一个字挤到第三行
+   * （9 字 / 9 字 / 「。」），比 2 行更难看。均分出来才是 6 / 6 / 7 这种正常形状。
+   *
+   * 只对 bg=none 生效（对话泡有气泡框兜着，行数该由气泡和字号决定）；
+   * 译文太短（字元数 < 行数 × 3）不动 —— 否则会排成「别 / 说 / 了」。
+   */
+  /**
+   * 内容节点**真实渲染**出来的行数（2026-11-20）。
+   *
+   * 不能用 canvas 度量代替：真盒子里少一个字宽就会再折一次，正好把均分好的行拆坏。
+   * 拿不到 computed style（离屏/未布局）时返回 0 = 「无法判断」，调用方按通过处理。
+   *
+   * @param {number} [lineHeightMul] 该气泡的 CSS 行距乘数；缺省从父节点
+   *        `--mt-line-height` 现取 —— 每条气泡行距不同，不能再按常量折算。
+   */
+  function renderedContentLines(content, fontSizePx, lineHeightMul) {
+    if (!content || !(fontSizePx > 0)) return 0;
+    var lineHeight = 0;
+    var padY = 0;
+    try {
+      if (typeof getComputedStyle === "function") {
+        var style = getComputedStyle(content);
+        lineHeight = parseFloat(style && style.lineHeight) || 0;
+        padY = (parseFloat(style && style.paddingTop) || 0) + (parseFloat(style && style.paddingBottom) || 0);
+      }
+    } catch (err) {
+      lineHeight = 0;
+    }
+    if (!(lineHeight > 0)) {
+      var mul = Number(lineHeightMul) > 0 ? Number(lineHeightMul) : nodeLineHeight(content.parentNode);
+      lineHeight = fontSizePx * mul;
+    }
+    var height = Number(content.scrollHeight) || 0;
+    if (!(height > 0)) return 0;
+    return Math.max(1, Math.round((height - padY) / lineHeight));
+  }
+
+  /**
+   * 均分后的旁白每一行是否都还读得下去（2026-11-20）。
+   *
+   * 判据只有一条：**任意一行的字元数 < 2 就否决**。硬凑原文行数时最容易出这种形状，
+   * 与其排出一个孤零零的「物」，不如让行数自然多一行或少一行。
+   */
+  function narrationLinesAreReadable(text) {
+    var lines = String(text || "").split("\n");
+    for (var i = 0; i < lines.length; i += 1) {
+      if (lines[i].replace(/\s+/g, "").length < 2) return false;
+    }
+    return true;
+  }
+
+  function tightenNarrationLines(node, boxWidthPx, boxHeightPx, fontSizePx) {
+    if (!node || !node.dataset || !node.classList) return;
+    if (!node.classList.contains("mt-bg-none")) return;
+    if (node.classList.contains("mt-jp-vertical")) return;
+    if (Number(node.dataset.fixedFontPercent) > 0) return;
+    var sourceLines = Math.max(1, Math.round(Number(node.dataset.sourceLineCount) || 1));
+    if (sourceLines < 2 || sourceLines > BREAK_MAX_LINES) return;
+    var raw = String(node.dataset.translated || "").trim();
+    if (!raw || !(boxWidthPx > 16) || !(fontSizePx > 0)) return;
+    var units = raw.replace(/\s+/g, "");
+    if (units.length < sourceLines * 3) return;
+    var content = node.querySelector ? node.querySelector(".mt-bubble-content") : null;
+    if (!content) return;
+    var measure = function (text) { return measureTextPx(text, fontSizePx, node); };
+    var contentWidth = Math.max(8, boxWidthPx - 2 * BUBBLE_PADDING_X_EM * fontSizePx);
+    var current = String(content.textContent || "");
+    var wasLines = countGreedyLines(current, contentWidth, measure);
+    if (wasLines >= sourceLines) return;
+    var lineWidths = parseLineWidthRatios(node.dataset.sourceLineWidths);
+    // 断行宽度留 6% 余量（2026-11-20 实机失败后补）：canvas `measureText` 与 DOM 真实排版
+    // 存在一字宽的误差（回退字体/字形合成差异），按满宽断出来的行放进真盒子会被**再折一次** ——
+    // 现场「以为是巨型怪物」在真机上被拆成「…怪」+「物」，「物」孤零零一行。
+    var breakWidth = Math.max(8, Math.floor(contentWidth * NARRATION_BREAK_SAFETY));
+    var candidate = formatBalancedLines(current, sourceLines, breakWidth, measure, null, lineWidths);
+    if (!candidate) return;
+    if (countGreedyLines(candidate, contentWidth, measure) !== sourceLines) return;
+    // 「单字成行」闸（2026-11-20 用户「需要」）：硬凑原文行数会把译文拆出光秃秃的一行
+    // （现场：5 行旁白排成「等级高到让 / 我差点误 / 以为是巨型怪 / 物 / 的猎人啊。」——
+    // 「物」独占一行）。只要有任何一行字元数 < 2，就放弃强制行数、保持自然折行：
+    // 行数对不上是「不够像」，单字成行是「难看」，后者更不能接受。
+    if (!narrationLinesAreReadable(candidate)) return;
+    // 渲染后实测（2026-11-20，参照 rebalanceTextNode 的同款校验）：canvas 量得再准，
+    // 也得以真盒子为准。设进 DOM 后按实际高度数行数，与目标行数不符就**整段回滚**，
+    // 保持自然折行 —— 宁可行数不齐，也不能排出孤字。
+    var previous = content.textContent;
+    content.textContent = candidate;
+    var rendered = renderedContentLines(content, fontSizePx);
+    if (rendered > sourceLines) {
+      content.textContent = previous;
+      console.log(
+        "MTNARROW-REJECT bubble=" + (node.dataset.mtLayer || node.dataset.index || "?") +
+          " srcLines=" + sourceLines + " rendered=" + rendered
+      );
+      return;
+    }
+    // 记住这一版，避免后续 rebalance 按「行数不变」的前提又并回去。
+    node.dataset.mtRebalanceKey = raw + "|" + Math.round(fontSizePx * 10) + "|" + Math.round(boxWidthPx);
+    console.log(
+      "MTNARROW bubble=" + (node.dataset.mtLayer || node.dataset.index || "?") +
+        " srcLines=" + sourceLines + " wasLines=" + wasLines + " rendered=" + rendered +
+        " text=" + candidate.replace(/\n/g, "|").slice(0, 40)
+    );
   }
 
   function rememberFontFit(key, value) {
@@ -1602,18 +2106,30 @@
   }
 
   /**
-   * 字号区间（纯函数，可单测）：起点跟原文字高走，拿不到才用「框高 × 0.78」；
-   * 上限 = min(120, 框高×0.88, 原字高×1.08)。
-   * originalH 可信时**不设 52px 硬顶**：译文应尽量与原文同字号，只保留 120px 防爆。
+   * 字号区间（纯函数，可单测）。
+   *
+   * ⚠️ 2026-11-20 修：`FONT_ORIGINAL_SCALE`（×1.08）**从来没有生效过**。
+   * 原写法 `startSize = min(originalH, …)` 之后又 `min(startSize, originalH × 1.08)` ——
+   * `min(originalH, originalH×1.08)` 恒等于 `originalH`，而二分搜索的上界就是 `startSize`，
+   * 于是字号永远等于原字高、1.08 那 8% 被自己吃掉了。这就是用户反复说「字号还是小了」
+   * 的直接原因（实测译文墨高只有原文的 87%）。现在起点直接乘上去。
+   *
+   * 口径（用户 2026-11-20 逐字确认）：
+   * - 起点 = **原文单行字高 × 1.08**（拿不到原字高才退「框高 × 0.78」）；
+   * - 上限 = min(120px 防爆, 框高 × 0.88, 原字高 × 1.08)，但**不许压到起点之下** ——
+   *   框高那道闸只用于「极端窄框」，不该把 1.08 抵消掉。
    */
   function resolveFontSizeRange(height, originalH) {
-    var startSize = originalH > 0
-      ? Math.min(originalH, FONT_ABS_MAX)
-      : Math.min(clamp(height * FONT_BASE_RATIO, FONT_MIN, FONT_MAX), FONT_MAX);
+    var startSize;
     var maxFont = Math.min(FONT_ABS_MAX, height * 0.88);
     if (originalH > 0) {
-      startSize = Math.min(startSize, originalH * FONT_ORIGINAL_SCALE);
-      maxFont = Math.min(maxFont, originalH * FONT_ORIGINAL_SCALE);
+      startSize = Math.min(originalH * FONT_ORIGINAL_SCALE, FONT_ABS_MAX);
+      maxFont = Math.max(
+        Math.min(maxFont, originalH * FONT_ORIGINAL_SCALE),
+        Math.min(startSize, FONT_ABS_MAX)
+      );
+    } else {
+      startSize = Math.min(clamp(height * FONT_BASE_RATIO, FONT_MIN, FONT_MAX), FONT_MAX);
     }
     return { startSize: startSize, maxFont: Math.max(maxFont, FONT_MIN) };
   }
@@ -1629,6 +2145,13 @@
     var text = String(node.textContent || "").trim();
     if (!text) return FONT_MIN;
     var vertical = node.classList.contains("mt-jp-vertical");
+    // bg=none（擦字补片上的旁白/特效字）横向裕量（2026-11-19）：ML Kit 对光晕/
+    // 描边字的宽度测量偏小（真机：「정화.」框宽 ≈ 真实字宽的 84%），盒宽约束会
+    // 把字号压到原文的一半以下。文字居中，向两侧溢出到补片上，通常仍是同色背景。
+    var fitWidth = width;
+    if (node.classList.contains("mt-bg-none")) {
+      fitWidth = Math.max(width, Math.round(width * FIT_NONE_WIDTH_SLACK));
+    }
     var fixedPercent = Number(node.dataset.fixedFontPercent) || 0;
     if (fixedPercent > 0 && Number(imageHeightPx) > 0) {
       // 跨图续排：与上一张图同一个字号（换算成显示像素），保证接缝两侧断行一致。
@@ -1640,7 +2163,7 @@
       // （实测：盒子 266×59、内容 233×113、2 行；用户看到的正是「字超出了原来的字体位置」）。
       // 所以这里只**收不放**：放得下就照抄固定值，放不下才二分收小到塞得进去。
       var fixed = Math.round(Number(imageHeightPx) * fixedPercent / 100 * 10) / 10;
-      var fixedProbe = prepareMeasureProbe(node, width, height, text, fixed);
+      var fixedProbe = prepareMeasureProbe(node, fitWidth, height, text, fixed);
       if (!isProbeOverflowing(fixedProbe)) return fixed;
       var fixLow = FONT_ABS_MIN;
       var fixHigh = fixed;
@@ -1663,10 +2186,13 @@
     var startSize = range.startSize;
     var maxFont = range.maxFont;
     var sourceHeightKey = originalH > 0 ? Math.round(originalH * 10) / 10 : 0;
-    var cacheKey = "std|" + (vertical ? "v" : "h") + "|" + width + "x" + height + "|" + sourceHeightKey + "|" + text;
+    // 行数守卫的决策依赖 source_line_count，必须进缓存键（2026-11-20）：
+    // 同文本同框的两个气泡，原文行数不同 → strict 决策不同。
+    var sourceLinesKey = vertical ? "" : "|" + Math.max(1, Math.round(Number(node.dataset.sourceLineCount) || 1));
+    var cacheKey = "std|" + (vertical ? "v" : "h") + "|" + fitWidth + "x" + height + "|" + sourceHeightKey + sourceLinesKey + "|" + text;
     var cachedSize = fontFitCache.get(cacheKey);
     if (Number.isFinite(cachedSize)) {
-      var cachedProbe = prepareMeasureProbe(node, width, height, text, cachedSize);
+      var cachedProbe = prepareMeasureProbe(node, fitWidth, height, text, cachedSize);
       if (isProbeOverflowing(cachedProbe)) {
         logFontExpansion(node, width, height, cachedSize, cachedProbe, "cache");
         expandForTextOverflow(node, width, height, cachedProbe);
@@ -1675,7 +2201,7 @@
     }
 
     resetOverflowExpansion(node);
-    var probe = prepareMeasureProbe(node, width, height, text, startSize);
+    var probe = prepareMeasureProbe(node, fitWidth, height, text, startSize);
     var low = FONT_ABS_MIN;
     var high = Math.max(startSize, FONT_ABS_MIN);
     var best = FONT_ABS_MIN;
@@ -1699,6 +2225,43 @@
       expandForTextOverflow(node, width, height, probe);
     }
     var normalized = Math.round(safeSize * 10) / 10;
+    // ---- 行数守卫（2026-11-20，issue② 真机复发修）----
+    // 拟合本身只保证「装进框里」，行数由**框高**决定 —— ML Kit 的块框常比字形高出
+    // 半行以上，框高富余时「多折一行 + 字号更大」会赢，于是 `정화.` → 「净化。」被
+    // 折成「净 / 化。」（Kotlin 链路同款现场，那边由 BubbleLineLimit 管）。
+    // 这里按**原文行数**（source_line_count）拟合一个 strict 字号：能守住
+    // （strict ≥ loose × LINE_KEEP_RATIO）就守行数，守不住才放开。
+    if (!vertical) {
+      var sourceLines = Math.max(1, Math.round(Number(node.dataset.sourceLineCount) || 1));
+      var looseLines = probeLineCount(probe);
+      if (looseLines > sourceLines) {
+        var lineLow = FONT_ABS_MIN;
+        var lineHigh = safeSize;
+        var lineBest = 0;
+        for (var lineStep = 0; lineStep < FONT_BINARY_STEPS; lineStep += 1) {
+          var lineMid = (lineLow + lineHigh) / 2;
+          probe.style.fontSize = lineMid + "px";
+          if (probeLineCount(probe) > sourceLines || probe.scrollWidth > probe.clientWidth + 0.5) {
+            lineHigh = lineMid;
+          } else {
+            lineBest = lineMid;
+            lineLow = lineMid;
+          }
+        }
+        var strictSize = lineBest > 0
+          ? Math.round(clamp(lineBest * safety, FONT_ABS_MIN, maxFont) * 10) / 10
+          : 0;
+        if (keepStrictLineCount(strictSize, safeSize, isShortTranslation(String(node.dataset.translated || "")))) {
+          normalized = strictSize;
+        }
+        console.log(
+          "MTFIT linefit bubble=" + (node.dataset.mtLayer || node.dataset.index || "?") +
+            " src=" + sourceLines + " looseLines=" + looseLines +
+            " loose=" + (Math.round(safeSize * 10) / 10) + " strict=" + strictSize + " chosen=" + normalized +
+            " text=" + String(node.dataset.translated || "").slice(0, 16)
+        );
+      }
+    }
     rememberFontFit(cacheKey, normalized);
     return normalized;
   }
@@ -1995,12 +2558,30 @@
       var fitted = fitBubbleFontSize(node, bubbleWidthPx, bubbleHeightPx, rect.height);
       node.style.fontSize = fitted.toFixed(1) + "px";
       applyStrokeWidth(node, fitted);
+      // 对话泡「按需放宽」（2026-11-20 用户口径）：放得下就不动，放不下才放宽到刚好够。
+      // 必须在均衡重排之前 —— 重排按传入宽度选断点，宽度定错断点就白排了。
+      var layoutWidthPx = 0;
+      try {
+        layoutWidthPx = widenBubbleForSourceLines(
+          node, bubbleWidthPx, bubbleHeightPx, fitted, rect.width
+        );
+      } catch (err) {
+        layoutWidthPx = 0;
+      }
+      var wrapWidthPx = layoutWidthPx > 0 ? layoutWidthPx : bubbleWidthPx;
       // 字号定了之后做一次「词边界 + 像素宽」均衡重排（2026-10-14）：
       // 保持行数不变，只换断点；断不开就保持现状（见 rebalanceTextNode）。
       try {
-        rebalanceTextNode(node, bubbleWidthPx, fitted);
+        rebalanceTextNode(node, wrapWidthPx, fitted);
       } catch (err) {
         // 重排失败不能拖垮渲染：保持原断行。
+      }
+      // 旁白按原行数重排（2026-11-20）：必须放在均衡重排之后 —— 重排按**整框宽**换断点，
+      // 先重排会被它按原宽重新并回更少的行。
+      try {
+        tightenNarrationLines(node, wrapWidthPx, bubbleHeightPx, fitted);
+      } catch (err) {
+        // 收紧失败只是行数不齐，不能拖垮渲染。
       }
     });
   }
@@ -2122,10 +2703,14 @@
         textNode = null;
       }
       if (textNode) {
-        var displayText = formatTranslationForOriginalLines(
-          cleanRenderableText(bubble.translated_text) || cleanRenderableText(bubble.original_text),
-          Math.max(1, Math.round(Number(bubble.source_line_count) || 1))
-        );
+        // 行结构完全交给「字号拟合（行数守卫）+ 像素感知均衡断行」两层
+        // （2026-11-20，「정화. → 净/化。」终修）：以前这里按 source_line_count 用
+        // 字符数 DP **强制**把译文拆成 N 行 —— sourceLineCount 被 OCR 误报抬高一
+        // （爆炸泡被接缝横切，一行读成两个 lineBox）时，任何拟合守卫都拦不住它：
+        // DP 在拟合之后直接把 3 个字劈成「净 / 化。」（末行 ≤2 字还有 +45 加分）。
+        // 现在显示原始译文：拟合按行数守卫选字号，rebalanceTextNode 按拟合后的
+        // 实际行数做词边界均衡 —— 行数错了也不再产生「按字数硬拆」的排版。
+        var displayText = cleanRenderableText(bubble.translated_text) || cleanRenderableText(bubble.original_text);
         var vertical = shouldUseVerticalLayout(bubble, displayText);
         textNode.classList.toggle("mt-jp-vertical", vertical);
         var contentNode = document.createElement("div");
@@ -2137,6 +2722,34 @@
         contentNode.style.width = "100%";
         contentNode.style.textAlign = normalizeAlignment(bubble.alignment);
         contentNode.style.whiteSpace = "pre-line";
+        // bg=none + 居中 + 非跨图固定字号：渲染宽度与字号拟合的横向裕量对齐
+        //（2026-11-19 修「净/化。」折行——拟合给了裕量字号，渲染层仍按盒宽折行）。
+        // 文字居中，向两侧对称溢出到擦字补片上（通常同色背景）。
+        //
+        // ⚠️ 负 margin 必须**两侧都给**（2026-11-20，用户「旁白偏左的」）：
+        // `.mt-bubble` 是 `display:flex; align-items:center`，交叉轴居中按 **margin box**
+        // 计算。只给 marginLeft 时 margin box = 125% − 12.5% = 112.5%，居中之后内容盒
+        // 中心被拉左 (125−100)/4 = 6.25% 框宽 —— headless Chrome 实测：400px 宽的旁白
+        // 框，内容中心在 196.15 而框中心在 220.00，**偏左 23.85px ≈ 一个字**。
+        // 两侧同值时 margin box = 100%，居中即真正对称（实测偏移 0.01px）。
+        // solid 气泡不走这条分支，所以只有旁白/无框文字会歪。
+        if (contentNode.style.textAlign === "center" &&
+            String(bubble.bg_type || "").toLowerCase() !== "solid" && Number(bubble.fixed_font_percent || 0) === 0) {
+          var slackMargin = (-(100 * (FIT_NONE_WIDTH_SLACK - 1)) / 2) + "%";
+          contentNode.style.width = (100 * FIT_NONE_WIDTH_SLACK) + "%";
+          contentNode.style.marginLeft = slackMargin;
+          contentNode.style.marginRight = slackMargin;
+        }
+        // 标点挤压（2026-11-19）：全角句号/逗号的字身格是一整个字宽，但字形只占
+        // 格子左下角 —— 居中排版按整格计算，视觉上文字被推向左边（用户：「其实是
+        // 有个句号，所以让本来居中的文字看起来不居中了」）。居中文本启用 halt
+        // （半宽标点变体，Source Han Sans / Noto Sans CJK 均支持），这是 CJK 排版
+        // 的标准做法；字体不支持时静默回退整宽，不产生回归。
+        if (contentNode.style.textAlign === "center") {
+          // 挂在气泡节点上：font-feature-settings 可继承到 content，
+          // 且 measureTextPx 要从 node 的 computed style 读到 halt 做测宽修正。
+          textNode.style.fontFeatureSettings = '"halt" 1';
+        }
         textNode.appendChild(contentNode);
         // 字号兜底撑开时，实底遮罩必须同步撑满（否则译文张到框外、原文露在外面）。
         // 只对 solid 生效：清理图背景的贴图数学相对节点自身尺寸，撑开会错位。
@@ -3064,6 +3677,25 @@
       var fitted = fitBubbleFontSize(node, bubbleWidthPx, bubbleHeightPx, nextRect.height);
       node.style.fontSize = fitted.toFixed(1) + "px";
       applyStrokeWidth(node, fitted);
+      var layoutWidthPx = 0;
+      try {
+        layoutWidthPx = widenBubbleForSourceLines(
+          node, bubbleWidthPx, bubbleHeightPx, fitted, nextRect.width
+        );
+      } catch (err) {
+        layoutWidthPx = 0;
+      }
+      var wrapWidthPx = layoutWidthPx > 0 ? layoutWidthPx : bubbleWidthPx;
+      try {
+        rebalanceTextNode(node, wrapWidthPx, fitted);
+      } catch (err) {
+        // 同上：重排失败保持原断行。
+      }
+      try {
+        tightenNarrationLines(node, wrapWidthPx, bubbleHeightPx, fitted);
+      } catch (err) {
+        // 同上：收紧失败只是行数不齐。
+      }
     });
   }
 
@@ -3099,7 +3731,20 @@
     }
 
     var bubbles = Array.isArray(payload.bubbles) ? payload.bubbles : [];
-    var signature = djb2Hash(JSON.stringify([payload.cleaned_url || "", bubbles]));
+    // 2026-11-11：几何也进 signature。以前只有 `cleaned_url + bubbles`，接缝带高度
+    // （`top_h_px` / `band_*`）变了也走「同一场景」复用：节点不重建、字号不重新拟合，
+    // 文字/盖板停在旧带的位置（用户：「截页那句放到下一页，翻回去才回到中间」）。
+    var signature = djb2Hash(JSON.stringify([
+      payload.cleaned_url || "",
+      Number(payload.band_left_px) || 0,
+      Number(payload.band_top_px) || 0,
+      Number(payload.band_width_px) || 0,
+      Number(payload.band_height_px) || 0,
+      Number(payload.top_h_px) || 0,
+      Number(payload.source_width_px) || 0,
+      Number(payload.source_height_px) || 0,
+      bubbles
+    ]));
     var existing = seamsByKey.get(seamKey);
     if (existing && existing.signature === signature && existing.root.isConnected) {
       // 同一场景（「原文 → 翻译」贴回）：只同步位置，保留节点身份（重建就是肉眼可见的闪烁）。
@@ -3167,8 +3812,15 @@
       lastRect: null,
       fontPending: true
     };
-    if (existing && existing.root.isConnected) existing.root.replaceWith(root);
-    layer.appendChild(root);
+    if (existing && existing.root.isConnected) {
+      // 只替换旧 root：旧盖板/旧译文跟着旧 root 一起移除。
+      // 被旧接缝挡掉的两半**保持抑制**（登记在 suppressedHalves 里，接缝失效时才恢复）——
+      // 这里不能 restore：下一张图那半在宿主侧已经摘过一次，恢复后不会被再次抑制，
+      // 会和新接缝同时出现（重影）。
+      existing.root.replaceWith(root);
+    } else {
+      layer.appendChild(root);
+    }
     seamsByKey.set(seamKey, entry);
     syncSeamPosition(entry);
     startFrameSync();
@@ -3257,6 +3909,14 @@
     _resolveSeamBand: resolveSeamBand,
     _fitBubbleFontSize: fitBubbleFontSize,
     _resolveFontSizeRange: resolveFontSizeRange,
+    _probeLineCount: probeLineCount,
+    _keepStrictLineCount: keepStrictLineCount,
+    _isShortTranslation: isShortTranslation,
+    _lineKeepRatio: function () { return LINE_KEEP_RATIO; },
+    _lineKeepRatioShort: function () { return LINE_KEEP_RATIO_SHORT; },
+    _narrationLinesAreReadable: narrationLinesAreReadable,
+    _resolveSourceLineHeight: resolveSourceLineHeight,
+    _defaultLineHeight: function () { return DEFAULT_LINE_HEIGHT; },
     _logTextOverlap: logTextOverlap,
     _resolveCoverQuad: resolveCoverQuad,
     _resolveCoverSegments: resolveCoverSegments,

@@ -110,6 +110,53 @@ class MlKitDetachedClusterSplitterTest {
     }
 
     @Test
+    fun keepsKoreanDialogueWordGapTogether() {
+        // 真机 Ridi 韩漫（ML Kit）：「내 | 일만 더 늘겠지.」之间的词距只有约 0.4 个字高。
+        // 旧判据（0.45 × 较小元素边长）把「내」拆成单独一块，单独译成「我」贴在气泡中间。
+        val korean = block(
+            id = 0,
+            text = "파고들어봐야,\n내 일만 더 늘겠지.",
+            box = intArrayOf(60, 100, 360, 160),
+            elements = listOf(
+                element("파고들어봐야,", 60, 100, 300, 124, line = 0),
+                element("내", 60, 136, 84, 160, line = 1),
+                element("일만", 94, 135, 142, 159, line = 1),
+                element("더", 150, 136, 174, 160, line = 1),
+                element("늘겠지.", 182, 135, 300, 159, line = 1)
+            )
+        )
+
+        val result = MlKitDetachedClusterSplitter.split(listOf(korean))
+
+        assertEquals(1, result.size)
+        assertEquals("파고들어봐야,\n내 일만 더 늘겠지.", result.first().text)
+    }
+
+    @Test
+    fun clusterTextIgnoresMlKitLineIndexWithinOneVisualRow() {
+        // ML Kit 有时把同一视觉行的词标成不同的 lineIndex。拆分后重建文字时必须按
+        // 几何读序（视觉行 + left），不能按 lineIndex —— 否则「내 일만」会被打乱。
+        val block = block(
+            id = 0,
+            text = "내 일만 더 늘겠지.\n쾅",
+            box = intArrayOf(60, 136, 320, 400),
+            elements = listOf(
+                element("내", 60, 136, 84, 160, line = 0),
+                element("일만", 94, 135, 142, 159, line = 1),
+                element("더", 150, 136, 174, 160, line = 2),
+                element("늘겠지.", 182, 135, 300, 159, line = 3),
+                element("쾅", 240, 330, 320, 400, line = 3)
+            )
+        )
+
+        val result = MlKitDetachedClusterSplitter.split(listOf(block))
+
+        assertEquals(2, result.size)
+        val dialogue = result.first { it.text.contains("늘겠지") }
+        assertEquals("내 일만 더 늘겠지.", dialogue.text)
+    }
+
+    @Test
     fun splitFragmentsAreNeverMergedBackByRules() {
         val a = block(
             id = 0,

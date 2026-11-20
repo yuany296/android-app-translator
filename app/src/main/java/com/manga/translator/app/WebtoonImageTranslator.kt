@@ -12,14 +12,19 @@ import android.util.Log
 import android.graphics.Typeface
 import com.manga.translator.overlay.BubbleColors
 import com.manga.translator.overlay.BubbleInteriorScanner
+import com.manga.translator.overlay.BubbleLineLimit
 import com.manga.translator.overlay.WritableAreaRefiner
 import com.manga.translator.overlay.erase.ErasePatch
 import com.manga.translator.store.AppSettings
+import com.manga.translator.store.EraseEngine
 import com.manga.translator.translate.BalancedLineBreaker
 import com.manga.translator.translate.Bubble
 import com.manga.translator.translate.BubbleGeometry
+import com.manga.translator.translate.LineBoxInkTightener
 import com.manga.translator.translate.NormalizedRect
 import com.manga.translator.translate.OcrBlockMergeRules
+import com.manga.translator.translate.ReadingOrder
+import com.manga.translator.translate.SourceScriptDetector
 import com.manga.translator.translate.TextAlignment
 import com.manga.translator.translate.TextBlock
 import com.manga.translator.translate.TextLayoutMetrics
@@ -287,7 +292,14 @@ class WebtoonImageTranslator(
                 topStrip?.recycle()
                 bottomStrip?.recycle()
             }
-            timer.mark("start", "src=${source.width}x${source.height} topH=$topH botH=$botH mode=$renderMode")
+            // 2026-11-12（「截页的移位」排障）：把拼接图实际尺寸也打出来 ——
+            // topH/botH 与 stitched 高度对不上、或条带宽与本图宽不一致（宽度错配时
+            // buildStitched 取三者最大宽），这一行能直接看出来。
+            timer.mark(
+                "start",
+                "src=${source.width}x${source.height} topH=$topH botH=$botH " +
+                    "stitched=${stitched.width}x${stitched.height} mode=$renderMode"
+            )
             try {
                 return translateStitched(
                     stitched,
@@ -345,9 +357,11 @@ class WebtoonImageTranslator(
                     "effective=${settings.sourceLanguage} override=true"
             )
         }
-        // 「inpaint 清理图」选项（浏览器设置，默认开）：整页 inpaint 出的背景连续一致，
-        // 观感比逐气泡贴片好；代价是多一次整页 inpaint，故做成可关的选项。
-        val inpaintClean = ServiceLocator.settingsRepository.isBrowserInpaintCleanEnabled()
+        // 「擦字引擎」三档（2026-11-20，取代旧的「inpaint 清理图」布尔开关）：
+        // 快速贴片 / 精细擦字 / 模型擦字。这里只读一次，往下统一翻译成
+        // 「要不要整页清理图 + 逐气泡策略 + 要不要 AOT 模型」三个动作，
+        // 避免每个调用点各自解释档位（见 prepareVisuals）。
+        val eraseEngine = ServiceLocator.settingsRepository.browserEraseEngine()
         // loading 框的阶段文案（单一来源在这里，见 WebtoonPhase）：UI 只负责显示。
         onPhase(WebtoonPhase.RECOGNIZING)
         val (ocrResult, pageHash) = try {
@@ -742,7 +756,7 @@ class WebtoonImageTranslator(
                     source = stitched,
                     pageHash = pageHash,
                     timer = timer,
-                    includeSolidInpaint = inpaintClean
+                    eraseEngine = eraseEngine
                 )
             }
             // 术语表读取也可能要解析大 JSON；从主线程挪到 IO，并和擦字/内容框准备并行。
@@ -818,7 +832,7 @@ class WebtoonImageTranslator(
         }
 
         val finalPrep = prep ?: throw IllegalStateException("visual prep missing")
-        val cleanupIssue = describeCleanupIssue(inpaintClean, finalPrep)
+        val cleanupIssue = describeCleanupIssue(eraseEngine, finalPrep)
         if (cleanupIssue != null) {
             warning = listOfNotNull(warning, cleanupIssue).joinToString(" ｜ ")
         }
@@ -1351,6 +1365,7 @@ class WebtoonImageTranslator(
             originalText = entry.bubble.originalText,
             translatedText = entry.bubble.translatedText.ifBlank { entry.bubble.originalText },
             sourceLineCount = renderer.resolveSourceLineCount(entry.bubble.sourceLineCount, entry.bubble.originalText),
+            sourceLineWidths = BrowserSceneBuilder.sourceLineWidths(entry.bubble.lineBoxes),
             vertical = entry.bubble.layout.equals("vertical", ignoreCase = true),
             alignment = TextAlignment.normalize(entry.bubble.alignment),
             bgType = if (solid) "solid" else "none",
@@ -1449,6 +1464,7 @@ class WebtoonImageTranslator(
                 originalText = bubble.originalText,
                 translatedText = bubble.translatedText.ifBlank { bubble.originalText },
                 sourceLineCount = renderer.resolveSourceLineCount(bubble.sourceLineCount, bubble.originalText),
+                sourceLineWidths = BrowserSceneBuilder.sourceLineWidths(bubble.lineBoxes),
                 vertical = bubble.layout.equals("vertical", ignoreCase = true),
                 alignment = TextAlignment.normalize(bubble.alignment),
                 bgType = if (bubble.bgType.equals("solid", ignoreCase = true)) "solid" else "none",
@@ -1456,6 +1472,11 @@ class WebtoonImageTranslator(
                 textColorHex = BrowserSceneBuilder.colorToHex(colors.textColor),
                 strokeColorHex = BrowserSceneBuilder.colorToHex(colors.strokeColor),
                 fontHeightPercent = if (srcH > 0) geometry.lineHeightPx / srcH * 100f else 0f,
+                // 排版宽度上限（字形框 → 气泡框）与原文行距比，都随气泡各自下发。
+                // ⚠️ 这两个字段在 [FinalBubble] 里算好了却没人读 → 一直是 0，
+                // 「按需放宽」和「行距跟原文」在真机上等于没开（2026-11-20 查）。
+                maxFitWidthPercent = geometry.maxFitWidthPercent,
+                lineSpacingRatio = geometry.lineSpacingRatio,
                 // 描边只在背景多色时才要（背景 = 清理图里这一块）；缺项时保留描边。
                 needsStroke = prep.strokeFlags[index] ?: true,
                 polygon = geometry.maskPolygonPercent,
@@ -1606,7 +1627,22 @@ class WebtoonImageTranslator(
         /** 实底填充的裁剪轮廓（略外扩的字形四边形，轴对齐时即为紧包围框）。 */
         val regionPolygonPercent: List<Float>?,
         val lineHeightPx: Float,
-        val fixedFontPx: Float?
+        val fixedFontPx: Float?,
+        /**
+         * 排版宽度**上限**（原图百分比宽）；0 = 不放宽。
+         *
+         * 只在「按原字号、原文行数放不下」时才被渲染层用上，而且只用**刚好够**的那一档
+         * （2026-11-20 用户口径），不是一路放宽到气泡框。
+         */
+        val maxFitWidthPercent: Float = 0f,
+        /**
+         * 原文**行距 ÷ 单行字高**（无量纲乘数）；0 = 没量到，渲染层用默认 1.48。
+         *
+         * 2026-11-20 用户「这个行距不是定值吧」：行距此前是写死的 CSS 常量，
+         * 对每一页每一条气泡都一样。现在逐气泡实测下发，渲染层按它设
+         * `--mt-line-height`（见 `mt-overlay-renderer.js::resolveSourceLineHeight`）。
+         */
+        val lineSpacingRatio: Float = 0f
     )
 
     /**
@@ -1648,7 +1684,7 @@ class WebtoonImageTranslator(
             // - 字号基线 = 行高中位数（见下方 lineHeightPx）。
             // Paddle / 跨缝合并泡拿不到逐行框 → null，行为与改动前一致。
             // -----------------------------------------------------------------
-            val lineBoxesPx = bubble.lineBoxes
+            val rawLineBoxesPx = bubble.lineBoxes
                 ?.filter { it.size == 4 && it.all { v -> v.isFinite() } }
                 ?.map { lb ->
                     RectF(
@@ -1660,6 +1696,46 @@ class WebtoonImageTranslator(
                 }
                 ?.filter { it.width() > 1f && it.height() > 1f }
                 ?.takeIf { it.isNotEmpty() }
+            // -----------------------------------------------------------------
+            // 逐行墨迹收紧 v2（2026-11-20 修「旁白文字偏左 + 字号偏大」真机回归）：
+            // 发光字的辉光、贴着文字的暗纹会把 ML Kit 行框撑大且**不对称**（真机实测：
+            // 旁白真实字形 x107..540，行框并集左边界伸到 x≈40 → 排版框锚在偏宽框中心
+            // = 偏左 32px；行高中位数同时被辉光撑大 ~30% → 译文字号放大 1.3 倍）。
+            // v1（OTSU 少数派）在真机 6 个气泡上一条都没触发：辉光占大半面积时收紧框
+            // ≈ 原框，被「面积 <92%」闸门拒绝。v2 改取色极性 + 行列投影
+            // （`LineBoxInkTightener`）：字核阈值 = bg→text 亮度 0.55 分位（辉光亮度
+            // 居中被挡住），边缘投影数不过峰值 15% 的列/行直接裁掉。取色不可用时回退
+            // v1 的 OTSU 口径。收紧后的行框参与 并集（→ maskRect/排版框/锚点）与
+            // 行高中位数（→ 字号）。`lit=` 无条件输出：0/N 说明收紧没触发。
+            // -----------------------------------------------------------------
+            val colors = prep.colors[index]
+            val textLuma = colors?.textColor?.let(::colorLuma)
+            val bgLuma = colors?.bgColor?.let(::colorLuma)
+            // 收紧「为什么没生效」也要能看到（2026-11-20 晚）：上一版对比度不够就整框放弃，
+            // 而 OTSU 回退在发光字上同样失效 —— 同一页里有的气泡收紧成功（字号准）、有的
+            // 失败（行高含辉光 → 字号大 1.3 倍），用户看到的就是「字号随机」。
+            // `lit=3/7[ok,ok,contrast,ok,…]` 直接指出是哪一个、卡在哪一档。
+            val profileOutcomes = rawLineBoxesPx?.map { raw ->
+                if (textLuma != null && bgLuma != null) {
+                    tightenLineBoxByProfile(stitched, raw, textLuma, bgLuma)
+                } else {
+                    null to LineBoxInkTightener.Reason.NO_COLORS
+                }
+            }
+            val lineBoxesPx = rawLineBoxesPx?.mapIndexed { i, raw ->
+                profileOutcomes?.getOrNull(i)?.first
+                    ?: tightenRectToInk(stitched, raw)
+                    ?: raw
+            }
+            val tightLineCount = if (rawLineBoxesPx != null && lineBoxesPx != null) {
+                lineBoxesPx.zip(rawLineBoxesPx).count { (tight, raw) -> tight != raw }
+            } else {
+                0
+            }
+            tiltProbe.append(
+                "lit=$tightLineCount/${lineBoxesPx?.size ?: 0}" +
+                    "[" + (profileOutcomes?.joinToString(",") { it.second.code } ?: "") + "] "
+            )
             val lineUnion = lineBoxesPx?.let { boxes ->
                 RectF(boxes[0]).apply {
                     for (i in 1 until boxes.size) union(boxes[i])
@@ -1719,7 +1795,7 @@ class WebtoonImageTranslator(
             // 字号基线：斜排四边形厚度 → 逐行框中位数（横排行高 / 竖排列宽）→
             // 块框 ÷ 行数（老口径兜底）。前两档都紧贴字形，「块框 ÷ 行数」会被
             // 块框松弛放大（见上方 lineBoxesPx 注释）。
-            val lineHeightPx = when {
+            var lineHeightPx = when {
                 quadThicknessPx > 2f -> quadThicknessPx / lineCount.coerceAtLeast(1)
                 lineBoxesPx != null -> {
                     val median = TextLayoutMetrics.medianLineBoxDimPx(
@@ -1729,6 +1805,72 @@ class WebtoonImageTranslator(
                     if (median > 2f) median else fallbackLineHeightPx
                 }
                 else -> fallbackLineHeightPx
+            }
+            // -----------------------------------------------------------------
+            // 原文行距（2026-11-20 用户「这个行距不是定值吧」）：
+            // 在此之前渲染层的行距是一**个**写死的 CSS 常量（`line-height:1.48`），
+            // 整本书、每一页、每一条气泡都用同一个值 —— 用户看出来的正是这件事。
+            // 原文的行距/字高比例本来随作品和字号变，能测就测：相邻行框中心的纵向
+            // 距离中位数 ÷ 行框中位数（见 `TextLayoutMetrics.lineSpacingRatio`）。
+            // 量不到（单行 / 行框缺失 / 结果离谱）返回 0，渲染层退回 1.48。
+            // -----------------------------------------------------------------
+            val sourceLineSpacingRatio = lineBoxesPx?.let {
+                TextLayoutMetrics.lineSpacingRatio(
+                    it.map { lb -> floatArrayOf(lb.left, lb.top, lb.right, lb.bottom) },
+                    vertical
+                )
+            } ?: 0f
+            if (sourceLineSpacingRatio > 0f) {
+                tiltProbe.append("lsr=${"%.2f".format(sourceLineSpacingRatio)} ")
+            }
+            // -----------------------------------------------------------------
+            // 横向 em 兜底（2026-11-20 第十一轮，修「旁白译文还能再收紧一点」）：
+            // 「墨迹行高」是一行里所有字形上下极端的跨度，韩文/假名字形充满度低，
+            // 跨度可达 1.3~1.4×em（진투 泡实测：行墨迹跨 120px、横向 em≈90px →
+            // 译文字号被系统性放大 1.35 倍——中文按 em 铺满，视觉上明显偏大）。
+            // 对全宽字元（韩文/汉字/假名）主导的行，「行墨迹宽 ÷ 字元数」直接量出
+            // em，与高度口径取小者；拉丁等宽度不均匀的行不启用（口径会翻车）。
+            // 只影响字号基线，框/锚点不动。
+            // -----------------------------------------------------------------
+            if (!vertical && lineBoxesPx != null) {
+                // em 矫正：行墨迹跨度和 em 差得远（韩文 ~1.3~1.4×），必须用「行宽 ÷ 字元数」
+                // 把字号拉回原文字号（2026-11-20 用户：「字号和行数尽量和原图一样」）。
+                //
+                // 旧前提是「原文按 \n 切出的行数 == 行框数」才能逐行配对，而 OCR 经常给多行框
+                // 却不给换行 —— 条件不满足就整段跳过，那一类气泡的字号永远偏大（同页里
+                // 带换行的正常、不带的偏大 = 用户看到的「随机」）。不匹配时改按行框宽度
+                // 比例近似分配再量 em；仍然「只收不放」，量偏也只会偏保守。
+                val lines = bubble.originalText.split('\n')
+                val paired = lines.size == lineBoxesPx.size
+                val ems = if (paired) {
+                    lines.zip(lineBoxesPx).mapNotNull { (text, box) ->
+                        TextLayoutMetrics.emFromLineInkWidth(box.width(), text)
+                    }
+                } else {
+                    TextLayoutMetrics.estimateLineEmsByWidth(
+                        text = bubble.originalText,
+                        lineWidthsPx = lineBoxesPx.map { it.width() }
+                    )
+                }
+                if (ems.isNotEmpty()) {
+                    val widthPitch = ems.sorted()[ems.size / 2]
+                    // ⚠️ **不改字号基线**（2026-11-20 用户定稿口径）：
+                    //
+                    //   「字高 × 1.08 是可以的，看上去和原字号差不多了。现在这个字号有点小了。」
+                    //
+                    // 高度口径 = 原文单行字高，×1.08 就是用户认可的字号，这是**最终口径**。
+                    // 「行宽 ÷ 字元数」估出的 em 只作**诊断**留在这里：它和高度口径的比值在
+                    // 真机上两个方向都出现过（模拟器夹具 em/字高 = 1.20，진투 泡 = 0.83），
+                    // 说明它是噪声而不是校准 —— 拿它去定字号，一次偏大一次偏小，
+                    // 用户看到的就是「字号很随机」。留着 `em_pitch` 是为了以后换 OCR 引擎时
+                    // 还能看出这两个口径差多少，不再让它参与决策。
+                    tiltProbe.append(
+                        "em_pitch=${"%.0f".format(widthPitch)}/${"%.0f".format(lineHeightPx)}" +
+                            (if (paired) "" else "(approx)") + " "
+                    )
+                } else {
+                    tiltProbe.append("em_skip=${lines.size}/${lineBoxesPx.size} ")
+                }
             }
             // -----------------------------------------------------------------
             // 排版框（2026-10-14 用户规则）：**就是字形框原样**，一个像素都不动。
@@ -1769,7 +1911,8 @@ class WebtoonImageTranslator(
                 outerRect = percentRectToPx(BubbleGeometry.outerRect(bubble), stitched.width, stitched.height),
                 lineCount = lineCount,
                 bgColor = prep.colors[index]?.bgColor,
-                lineHeightPx = lineHeightPx
+                lineHeightPx = lineHeightPx,
+                expandToContainer = bubble.bgType.equals("solid", ignoreCase = true)
             )
             // 字号输入诊断（2026-09-30 用户反馈「倾斜的文本看不清」）：
             // 真机上 `font_height_percent` 只有 3.13%（真值 11.09%），字号被 FONT_MIN 兜住 = 10px。
@@ -1780,22 +1923,38 @@ class WebtoonImageTranslator(
                     " lines=$lineCount" +
                     " lb=${lineBoxesPx?.size ?: 0}" +
                     " mask=${"%.0f".format(maskRect.width())}x${"%.0f".format(maskRect.height())}" +
+                    "@(${maskRect.left.toInt()},${maskRect.top.toInt()})" +
                     " fit=${"%.0f".format(layoutRect.width())}x${"%.0f".format(layoutRect.height())}" +
+                    "@(${layoutRect.left.toInt()},${layoutRect.top.toInt()})" +
                     " src=${srcW}x$srcH stitch=${stitched.width}x${stitched.height}" +
                     " topH=$topH poly=${bubble.polygon?.size ?: 0}" +
                     " maskQuad=${maskQuadSource?.size ?: 0} vertical=$vertical "
             )
+            // 排版框 = **字形框原样**（2026-11-20 用户口径最终版）：「只有放不下的时候才
+            // 进行放宽；如果原来的行数和字号是可以放下的话，就不需要放宽了。而且放宽也不能
+            // 直接放宽到整个气泡框宽度，而是放宽到可以按照原来的行数可以放下。」
+            //
+            // 「放得下 / 放宽多少」必须用**真实字体度量**判断，而 Kotlin 侧只有 StaticLayout
+            // （与 WebView 的字体不是同一套，会差一个字宽）。所以这里不再替渲染层决定宽度：
+            // 下发字形框（排版基准）+ 气泡框宽度上限（[maxFitWidthPercent]），
+            // 由 `mt-overlay-renderer.js::widenBubbleForSourceLines` 用 canvas measureText
+            // 二分出「刚好能保住原文行数」的那一档 —— 不超宽一个像素就不放宽。
             val boxPercent = BrowserSceneBuilder.stitchedRectPxToSource(
-                leftPx = layoutRect.left,
-                topPx = layoutRect.top,
-                widthPx = layoutRect.width(),
-                heightPx = layoutRect.height(),
+                leftPx = maskRect.left,
+                topPx = maskRect.top,
+                widthPx = maskRect.width(),
+                heightPx = maskRect.height(),
                 stitchedWidthPx = stitched.width,
                 stitchedHeightPx = stitched.height,
                 topStripHeightPx = topH,
                 sourceWidthPx = srcW,
                 sourceHeightPx = srcH
             )
+            val maxFitWidthPercent = if (layoutRect.width() > maskRect.width() + 1f) {
+                layoutRect.width() / stitched.width * 100f
+            } else {
+                0f
+            }
             // -----------------------------------------------------------------
             // 盖板区域（= 遮罩，与**排版框**彻底分开）
             //
@@ -1931,7 +2090,9 @@ class WebtoonImageTranslator(
                 // 钳过的盖板丢掉轮廓证据（用被污染的轮廓再裁只会更怪）—— 渲染层退回矩形。
                 regionPolygonPercent = if (coverClamp != null) null else regionPolygonPercent,
                 lineHeightPx = lineHeightPx,
-                fixedFontPx = fixedFontPx
+                fixedFontPx = fixedFontPx,
+                maxFitWidthPercent = maxFitWidthPercent,
+                lineSpacingRatio = sourceLineSpacingRatio
             )
         }
         flushTiltProbe()
@@ -1956,10 +2117,16 @@ class WebtoonImageTranslator(
         outerRect: RectF,
         lineCount: Int,
         bgColor: Int?,
-        lineHeightPx: Float
+        lineHeightPx: Float,
+        expandToContainer: Boolean = true
     ): RectF {
         val fallback = RectF(glyphRect)
         if (glyphRect.width() < 8f || glyphRect.height() < 8f) return fallback
+        // 旁白/拟声词（bg=none）没有对话框：内壁扫描和 credibleContainer 在插画上量到的
+        // 「容器」是任意背景结构 —— 真机实测（2026-11-20）428 宽的旁白字形框被对称扩到
+        // 1088 宽（2.5 倍）。排版框回到「字形框原样」规则（2026-10-14），容器扩展只留给
+        // 真对话框（bg=solid）。
+        if (!expandToContainer) return fallback
         val glyph = BubbleFitBoxPolicy.Box(
             glyphRect.left,
             glyphRect.top,
@@ -1984,19 +2151,33 @@ class WebtoonImageTranslator(
         } else {
             null
         }
+        val outerBox = BubbleFitBoxPolicy.Box(
+            outerRect.left,
+            outerRect.top,
+            outerRect.right,
+            outerRect.bottom
+        )
         val container = interiorContainer ?: BubbleFitBoxPolicy.credibleContainer(
             glyph = glyph,
-            candidate = BubbleFitBoxPolicy.Box(
-                outerRect.left,
-                outerRect.top,
-                outerRect.right,
-                outerRect.bottom
-            ),
+            candidate = outerBox,
             maxWidthRatio = REGION_FIT_MAX_WIDTH_RATIO,
             maxHeightRatio = REGION_FIT_MAX_HEIGHT_RATIO
         ) ?: return fallback
+        // 「放宽一点，只要不超过气泡框」（2026-11-20 用户口径）：容器可以比字形框宽，
+        // 但必须被气泡本体（区域框）夹住，不能量到面板/页面上去。
+        val confined = BubbleFitBoxPolicy.confineToBubbleBox(
+            glyph = glyph,
+            container = container,
+            bubbleBox = outerBox,
+            maxRatio = REGION_FIT_MAX_WIDTH_RATIO
+        )
         val inset = maxOf(2f, lineHeightPx * LAYOUT_FIT_INSET_RATIO)
-        val fit = BubbleFitBoxPolicy.expandSymmetrically(glyph, container, inset)
+        val fit = BubbleFitBoxPolicy.expandSymmetrically(
+            glyph = glyph,
+            container = confined,
+            insetPx = inset,
+            maxWidthRatio = LAYOUT_FIT_MAX_WIDTH_RATIO
+        )
         if (fit.left == glyph.left && fit.top == glyph.top &&
             fit.right == glyph.right && fit.bottom == glyph.bottom
         ) {
@@ -2590,6 +2771,58 @@ class WebtoonImageTranslator(
         return InkGeometry(RectF(quadLeft, quadTop, quadRight, quadBottom), corners)
     }
 
+    /** ARGB → 0-255 亮度（Rec.601 加权，与墨迹收紧/取色同一口径）。 */
+    private fun colorLuma(color: Int): Int =
+        ((color shr 16 and 0xFF) * 299 + (color shr 8 and 0xFF) * 587 + (color and 0xFF) * 114) / 1000
+
+    private fun lumaArrayOf(pixels: IntArray): IntArray {
+        val luma = IntArray(pixels.size)
+        for (i in pixels.indices) {
+            val pixel = pixels[i]
+            luma[i] = ((pixel shr 16 and 0xFF) * 299 +
+                (pixel shr 8 and 0xFF) * 587 +
+                (pixel and 0xFF) * 114) / 1000
+        }
+        return luma
+    }
+
+    /**
+     * 行列投影收紧单个行框（[LineBoxInkTightener] 的 Bitmap 包装，2026-11-20）。
+     *
+     * 极性来自取色（text/bg 亮度）：发光字旁白里辉光占大半面积，OTSU「少数派=墨迹」
+     * 猜不出方向（v1 真机 6 个气泡 0 触发）；取色直接给极性，投影裁掉边缘噪声列/行。
+     * 判据不可靠（对比度不足/字核太少/收紧过狠）返回 null，调用方退回 OTSU 口径。
+     */
+    private fun tightenLineBoxByProfile(
+        stitched: Bitmap,
+        rect: RectF,
+        textLuma: Int,
+        bgLuma: Int
+    ): Pair<RectF?, LineBoxInkTightener.Reason> {
+        val left = rect.left.toInt().coerceIn(0, stitched.width - 1)
+        val top = rect.top.toInt().coerceIn(0, stitched.height - 1)
+        val right = rect.right.toInt().coerceIn(left + 1, stitched.width)
+        val bottom = rect.bottom.toInt().coerceIn(top + 1, stitched.height)
+        if (right - left < 8 || bottom - top < 8) {
+            return null to LineBoxInkTightener.Reason.SMALL_BOX
+        }
+        val w = right - left
+        val h = bottom - top
+        val pixels = IntArray(w * h)
+        runCatching { stitched.getPixels(pixels, 0, w, left, top, w, h) }
+            .getOrElse { return null to LineBoxInkTightener.Reason.SMALL_BOX }
+        val outcome = runCatching {
+            LineBoxInkTightener.tightenDetailed(lumaArrayOf(pixels), w, h, textLuma, bgLuma)
+        }.getOrNull() ?: return null to LineBoxInkTightener.Reason.NO_CORE
+        val bounds = outcome.bounds ?: return null to outcome.reason
+        return RectF(
+            (left + bounds[0]).toFloat(),
+            (top + bounds[1]).toFloat(),
+            (left + bounds[2]).toFloat(),
+            (top + bounds[3]).toFloat()
+        ) to LineBoxInkTightener.Reason.OK
+    }
+
     /**
      * 把 OCR 给的偏松文字框收紧到**墨迹实际范围**（拼接图像素坐标）。
      *
@@ -2758,7 +2991,15 @@ class WebtoonImageTranslator(
                     source.height
                 ),
                 // 背景单色就不描边（判据与 DOM 覆盖层完全一致，两条链路观感才对得上）。
-                needsStroke = prep.strokeFlags[index] ?: true
+                needsStroke = prep.strokeFlags[index] ?: true,
+                // 原文逐行框：按原文行宽比例重排（没有就走贪心，不再拉平）。
+                sourceLineBoxes = bubble.lineBoxes,
+                // 行数守卫（2026-11-20）：竖排的行数由列布局自己管，不参与横排行数闸。
+                sourceLineCount = if (bubble.layout.equals("vertical", ignoreCase = true)) {
+                    0
+                } else {
+                    bubble.sourceLineCount
+                }
             )
             fontProbe.append("${size.toInt()}/${geometry.lineHeightPx.toInt()}${alignTag(bubble.alignment)} ")
         }
@@ -2888,6 +3129,32 @@ class WebtoonImageTranslator(
                     }
             )
         }
+        // 源语言 ↔ 识别脚本不一致诊断（2026-11-20，issue③ 取证）：
+        // 「末行变 `o?`」「只认出前两个字」这类现场，常见根因不是排版而是**模型选错**——
+        // 首页源语言设成韩文/日文时，若这一页的 OCR 结果里几乎没有对应脚本的字符，
+        // 说明识别器读的并不是这个语言（日文模型读韩文会吐无谚文的乱码，且置信度仍高）。
+        // 这里只取证、不自动换模型重跑：整页重识别成本高，而且会掩盖真实原因。
+        // 排障时配合 `ocr_blocks_all` 一起看（本条给统计，那条给原样文本与坐标）。
+        run {
+            val sourceLanguage = settings.sourceLanguage.trim().lowercase()
+            if (structureBlocks.isNotEmpty() && (sourceLanguage == "ko" || sourceLanguage == "ja")) {
+                val counts = SourceScriptDetector.countScripts(structureBlocks.map { it.text })
+                val hasOwnScript = when (sourceLanguage) {
+                    "ko" -> counts.hangul > 0
+                    else -> counts.kana > 0
+                }
+                if (!hasOwnScript) {
+                    timer.mark(
+                        "ocr_script_mismatch",
+                        "source=$sourceLanguage hangul=${counts.hangul} kana=${counts.kana} " +
+                            "han=${counts.han} latin=${counts.latin} blocks=${structureBlocks.size} :: " +
+                            structureBlocks.take(6).joinToString(" ˌ ") { block ->
+                                block.text.replace('\n', '⏎').take(14)
+                            }
+                    )
+                }
+            }
+        }
         // 缝感知分组（2026-10-03）：把**页面切缝**告诉 planner —— 拼接图里「上一气泡的尾行」
         // 与「下一气泡的首行」几何上常常紧挨着，纯邻近合并会把两个气泡的台词并成一句
         // （真机 `erase_target` 实测 `…두 가지 밖에 없는데.! 악질들한테 걸리기라도 …`）。
@@ -2904,20 +3171,46 @@ class WebtoonImageTranslator(
             bottomBoundaryPx = bottomLimit,
             cutGracePx = seamGrace
         )
+        // 分界残行（2026-11-20，用户反馈「分开的情况都是最后一句的一点点被截断」）：
+        // 被页面分界切掉半截的那行会被 OCR 单独报成一个很矮的块，若不拦下就会变成
+        // 「气泡主体 + 底部小条」两段、两套字号，小条里的半个字还会译成乱码。
+        // 这里按 [SeamLineSliver] 的窄判据把它整块剔掉（原文像素留着，滚一屏再正常翻）。
+        val sliverDrop = SeamLineSliver.dropFragments(structureBlocks, seamPx = bottomLimit)
+        val usableBlocks = sliverDrop.kept
+        if (sliverDrop.dropped.isNotEmpty()) {
+            timer.mark(
+                "seam_sliver_dropped",
+                "dropped=${sliverDrop.dropped.size} seam=${bottomLimit.toInt()} " +
+                    "medianLine=${SeamLineSliver.medianLineHeight(structureBlocks).toInt()} :: " +
+                    sliverDrop.dropped.joinToString(" ˌ ") { block ->
+                        block.text.replace('\n', '⏎').take(12) +
+                            "@${block.left.toInt()},${block.top.toInt()}," +
+                            "${(block.right - block.left).toInt()}x${(block.bottom - block.top).toInt()}"
+                    }
+            )
+        }
         // 合并判决诊断（2026-10-03）：把「接近但被拒」的出对汇总成一行 ——
         // 排查「两个气泡被并成一段」时，这一行直接给出被拒原因与几何。
         val mergeRejects = mutableListOf<BlockMergeReject>()
         bubbleFirstRegionPlanner.setMergeDiagnostics(mergeRejects)
+        // 分界屏障否决（2026-11-20）：与「合并判据拒绝」分开记 —— 前者在判据之前就 return，
+        // 以前完全无日志，导致「同一句为什么被拆成两块」永远查不清是缝的锅还是判据的锅。
+        val seamVetoes = mutableListOf<SeamVeto>()
+        bubbleFirstRegionPlanner.setSeamVetoDiagnostics(seamVetoes)
         val routing = try {
             bubbleFirstRegionPlanner.route(
                 bubbleRegions = bubbleRegions,
-                textBlocks = structureBlocks,
+                textBlocks = usableBlocks,
                 imageWidth = bitmap.width,
                 imageHeight = bitmap.height,
                 separatedByWhitespace = null
             )
         } finally {
+            bubbleFirstRegionPlanner.setSeamVetoDiagnostics(null)
             bubbleFirstRegionPlanner.setSeamBoundaries(0f, 0f, 0f)
+        }
+        BubbleFirstRegionPlanner.seamVetoDiag(seamVetoes)?.let { diag ->
+            timer.mark("seam_veto", diag)
         }
         val assignments = (
             routing.bubbleAssignments.filter { it.blocks.isNotEmpty() } +
@@ -2942,6 +3235,26 @@ class WebtoonImageTranslator(
             "bubble_first_result_stats",
             "regions=${bubbleRegions.size} assignments=${assignments.size} final=${bubbles.size}"
         )
+        // 气泡级尾巴合并（2026-11-20，issue⑥ 第三轮）：块级合并层拦不住的拆分
+        // （区域归属分家 / 拆散组永不回并）存活到气泡列表时，用 SeamSplitLineTail 同一套
+        // 窄判据把「主体 + 贴缝单行尾巴」并回一个气泡 —— 一份译文、一个字号。
+        // 必须在翻译之前：合并后 translatedText 置空，整句走一次正常翻译。
+        val tailMerge = SeamBubbleTailMerger.mergeTails(
+            bubbles = bubbles,
+            canvasWidth = bitmap.width,
+            canvasHeight = bitmap.height,
+            seamPx = bottomLimit
+        )
+        val mergedBubbles = tailMerge.bubbles
+        if (tailMerge.merged.isNotEmpty()) {
+            timer.mark(
+                "seam_tail_merge",
+                "count=${tailMerge.merged.size} seam=${bottomLimit.toInt()} :: " +
+                    tailMerge.merged.joinToString(" ˌ ") { merged ->
+                        "[${merged.upperText.replace('\n', '⏎').take(14)}]+[${merged.lowerText.take(14)}]"
+                    }
+            )
+        }
         // 合并诊断（2026-10-31）：`merged=N` = 本轮把「气泡外紧接的续行」收编进气泡的个数。
         // 用户反馈「同一句被拆成两块」时，先看这里是不是 0；是 0 说明没命中续行判据
         // （收尾标点/垂直间隙/对齐），再看 `ocr_blocks_all` 两块的实际框。
@@ -2952,7 +3265,7 @@ class WebtoonImageTranslator(
         // 最终分组文本（排障用）：`原文@x,y` —— 直接对照「两句话是不是被并成一句」。
         timer.mark(
             "bubble_first_texts",
-            bubbles.joinToString(" ˌ ") { bubble ->
+            mergedBubbles.joinToString(" ˌ ") { bubble ->
                 bubble.originalText.replace('\n', '⏎').take(18) +
                     "@${bubble.x.toInt()},${bubble.y.toInt()}"
             }
@@ -2961,7 +3274,7 @@ class WebtoonImageTranslator(
         // `boxes` = 逐行框数；为 0 时对齐只能按块几何推断，右侧错位先查这里。
         timer.mark(
             "bubble_alignment",
-            bubbles.take(8).joinToString(" ˌ ") { bubble ->
+            mergedBubbles.take(8).joinToString(" ˌ ") { bubble ->
                 "${bubble.alignment}/${bubble.layout}" +
                     " lines=${bubble.sourceLineCount} boxes=${bubble.lineBoxes?.size ?: 0}" +
                     " ${bubble.originalText.replace('\n', '⏎').take(12)}"
@@ -2973,22 +3286,22 @@ class WebtoonImageTranslator(
         // 用 android.util.Log 会让单测抛 `not mocked`（实测 7 个单测一起挂）。
         // 所以 planner 把原因作为 `layoutReason` 带出来，由这里记录。
         // 只在**确实判成竖排**时打，避免每张图都刷一行噪声。
-        bubbles.filter { it.layout.equals("vertical", ignoreCase = true) }.take(4).forEach { b ->
+        mergedBubbles.filter { it.layout.equals("vertical", ignoreCase = true) }.take(4).forEach { b ->
             android.util.Log.d(
                 "WebtoonImageTranslator",
                 "vertical_layout reason=${b.layoutReason.ifBlank { "unknown" }} " +
                     "box=${b.w.toInt()}x${b.h.toInt()}(%) text=${b.originalText.take(20)}"
             )
         }
-        if (bubbles.isEmpty()) {
+        if (mergedBubbles.isEmpty()) {
             timer.mark("bubble_first_fallback", "reason=empty_result mode=local_group")
             // 这里才打 OCR 原文清单：分组失败时最需要知道「OCR 到底认出了什么」。
             // 走到这一步说明「有块但没组出气泡」，块清单就是定位它的唯一线索。
             timer.mark("ocr_texts_nobubble", "blocks=${structureBlocks.size} :: $ocrBlockDigest")
             return groupLocalBlocks(structureBlocks, bitmap.width, bitmap.height, timer)
         }
-        timer.mark("ocr_response", "stage=ocr bubbles=${bubbles.size}")
-        timer.mark("response_ok", "stage=ocr bubbles=${bubbles.size}")
+        timer.mark("ocr_response", "stage=ocr bubbles=${mergedBubbles.size}")
+        timer.mark("response_ok", "stage=ocr bubbles=${mergedBubbles.size}")
         // 「纯色底就当 solid 处理」（2026-10-13 用户：「这个截页处的气泡框是纯色背景，但是它用的是
         // 清理图。希望处理为 solid」）：
         //
@@ -3003,7 +3316,7 @@ class WebtoonImageTranslator(
         //    （`BubbleInteriorScanner`，环被气泡外的插画污染时靠它）。
         // 两条都不成立（网点/渐变/插画）就什么都不做 —— 平涂色块比灰痕更糟，底线不破。
         val upgrades = mutableListOf<String>()
-        val tuned = bubbles.mapIndexed { index, bubble ->
+        val tuned = mergedBubbles.mapIndexed { index, bubble ->
             if (bubble.bgType.equals("solid", ignoreCase = true)) return@mapIndexed bubble
             val sampled = ServiceLocator.bubbleColorExtractor.sampleBackground(bitmap, bubble)
                 ?: return@mapIndexed bubble
@@ -3026,10 +3339,10 @@ class WebtoonImageTranslator(
         }
         // 正常路径只在「块数明显多于气泡数」时打一行，用于发现「有文字被丢在分组之外」
         // —— 用户报的缺句就是这种形态（块被认出来了，但没被分进任何气泡）。
-        if (structureBlocks.size > bubbles.size) {
+        if (structureBlocks.size > mergedBubbles.size) {
             timer.mark(
                 "ocr_texts_dropped",
-                "blocks=${structureBlocks.size} bubbles=${bubbles.size} :: $ocrBlockDigest"
+                "blocks=${structureBlocks.size} bubbles=${mergedBubbles.size} :: $ocrBlockDigest"
             )
         }
         return TranslationResult(tuned)
@@ -3088,7 +3401,7 @@ class WebtoonImageTranslator(
             grouped.getOrPut(root) { mutableListOf() }.add(block)
         }
         return grouped.values.map { members ->
-            members.sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
+            ReadingOrder.horizontalBlocks(members)
         }
     }
 
@@ -3112,8 +3425,7 @@ class WebtoonImageTranslator(
         val bottomPx = (rawBottom + padY).coerceIn(0f, imageHeight.toFloat())
         val widthPx = maxOf(1f, rightPx - leftPx)
         val heightPx = maxOf(1f, bottomPx - topPx)
-        val originalText = memberBlocks
-            .sortedWith(compareBy<TextBlock> { it.top }.thenBy { it.left })
+        val originalText = ReadingOrder.horizontalBlocks(memberBlocks)
             .joinToString(separator = "\n") { it.text.trim() }
             .trim()
         if (originalText.isBlank()) return null
@@ -3188,6 +3500,8 @@ class WebtoonImageTranslator(
         val cleanedAvailable: Boolean = false,
         val patchCount: Int = 0,
         val cleanedPatchedCount: Int = 0,
+        /** 其中来自 AOT 模型推理的贴片数（用于「模型擦字」档的提示文案）。 */
+        val modelPatchedCount: Int = 0,
         /** 全部擦字目标都是纯色气泡：跳过整页 cleaned image 是速度优化，不是失败。 */
         val allSolid: Boolean = false
     ) {
@@ -3196,12 +3510,14 @@ class WebtoonImageTranslator(
     }
 
     /**
-     * @param includeSolidInpaint 「精细擦字」开关（浏览器设置，默认开）。两条路线的分工是**硬**的
+     * @param eraseEngine 擦字引擎档位（浏览器设置，默认 [EraseEngine.OPENCV]）。两条路线的分工是**硬**的
      *   （2026-10-11 用户要求：「开启的时候最符合原文，关闭的时候只考虑速度，只要显示出来译文就行」）：
-     *   - **开 = 质量优先**：整页清理图必建（纯色气泡直填背景色、旁白墨迹级 inpaint），每个气泡的
-     *     盖板背景都来自它 → 与原文最接近；
-     *   - **关 = 速度优先**：一张清理图都不建（整页 inpaint + 整页 JPEG 导出全省），逐气泡策略
-     *     `FAST_ONLY`，`bg=none` 气泡改用**不透明实底盖板**（`flat_cover`，见 [buildScene]）。
+     *   - **[EraseEngine.FAST] = 速度优先**：一张清理图都不建（整页 inpaint + 整页 JPEG 导出全省），
+     *     逐气泡策略 `FAST_ONLY`，`bg=none` 气泡改用**不透明实底盖板**（`flat_cover`，见 [buildScene]）。
+     *   - **[EraseEngine.OPENCV] = 质量优先**：整页清理图必建（纯色气泡直填背景色、旁白墨迹级 inpaint），
+     *     每个气泡的盖板背景都来自它 → 与原文最接近。
+     *   - **[EraseEngine.AOT]**：同上仍建清理图（旁白没有逐行框，只能靠它做底纹），
+     *     额外的「复杂背景气泡」交给 AOT 模型重建，失败自动回落 OpenCV / 本地贴片。
      *
      *   （2026-09-28 用户反馈「开不开好像都一样」：旧实现关闭时逐气泡仍走 OPENCV_INPAINT 且照建
      *   清理图，出来的背景和开启几乎一样，既没省时间也没看出区别。）
@@ -3211,8 +3527,9 @@ class WebtoonImageTranslator(
         source: Bitmap,
         pageHash: String,
         timer: TranslationTimer,
-        includeSolidInpaint: Boolean = false
+        eraseEngine: EraseEngine = EraseEngine.DEFAULT
     ): ImageVisualPrep {
+        val includeSolidInpaint = eraseEngine.needsCleanedImage
         // 只擦「有内容可覆盖」的区域：OCR 读不出原文的区域擦了只会留下白块（2026-09-30 用户
         // 要求「读不出就别擦」）。判据与理由见 EraseTargets.kt —— 不做任何语言假设。
         // 读不出的区域已在上游（translateStitched 的 erase_skip）整块丢弃，这里再过滤是兜底。
@@ -3262,12 +3579,19 @@ class WebtoonImageTranslator(
                 else -> "skipped=fast_mode"
             }
         )
-        val erasePolicy = if (needsCleanedImage) {
-            com.manga.translator.overlay.EraseStrategyPolicy.OPENCV_WHEN_AVAILABLE
-        } else {
+        // 全纯色页的 2026-11-02 速度优化优先于档位：既然整页 inpaint 已经跳过，
+        // 逐气泡也不该再走 OpenCV（每枚 50–150ms），直接用快速贴片把原文盖死。
+        val erasePolicy = if (allSolid) {
             com.manga.translator.overlay.EraseStrategyPolicy.FAST_ONLY
+        } else {
+            eraseEngine.toEraseStrategyPolicy()
         }
-        timer.mark("erase_mode", "inpaint_clean=$includeSolidInpaint policy=${erasePolicy.name}")
+        val modelEnabled = eraseEngine.usesModel
+        timer.mark(
+            "erase_mode",
+            "engine=${eraseEngine.id} inpaint_clean=$includeSolidInpaint " +
+                "policy=${erasePolicy.name} model=$modelEnabled"
+        )
         val patches = ServiceLocator.eraseProcessor.erasePage(
             source = source,
             bubbles = eraseTargets,
@@ -3275,7 +3599,8 @@ class WebtoonImageTranslator(
             policy = erasePolicy,
             onPerf = { tag, extra -> timer.mark(tag, extra) },
             cleanedImage = cleanedImage,
-            cleanedForAllBubbles = includeSolidInpaint
+            cleanedForAllBubbles = includeSolidInpaint,
+            modelEnabled = modelEnabled
         )
         // 清理图不在这里回收：覆盖层模式要把它导出成 JPEG（buildScene），
         // 统一由 translateStitched 收尾释放。
@@ -3303,16 +3628,21 @@ class WebtoonImageTranslator(
         val colors = result.bubbles.mapIndexed { index, bubble ->
             index to ServiceLocator.bubbleColorExtractor.extract(source, bubble)
         }.toMap()
-        // 配色诊断：`b0=#文字色/#底色` —— 用户反馈「彩色字被压成黑色」时直接看这行。
+        // 配色诊断：`b0=#文字色/#底色(top=#桶色x数,...)` —— 用户反馈「彩色字被压成黑色」
+        // 时直接看这行；top 列表是墨色像素数前 3 的候选桶，用来判断众数桶是否被
+        // 描边/抗锯齿边带偏（旁白发光字「该取多亮的紫」靠它裁决）。
         timer.mark(
             "sampled_colors",
             colors.entries.sortedBy { it.key }.joinToString(" ") { (index, color) ->
+                val top = color.inkTopCandidates.take(3).joinToString(",") { candidate ->
+                    "#%06Xx%d".format(candidate.color and 0xFFFFFF, candidate.count)
+                }
                 "b$index=#%06X/#%06X(n=%d/%d)".format(
                     color.textColor and 0xFFFFFF,
                     color.bgColor and 0xFFFFFF,
                     color.inkSamples,
                     color.bgSamples
-                )
+                ) + if (top.isNotEmpty()) "(top=$top)" else ""
             }
         )
         timer.mark("erase_patch_count", "count=${patches.size}")
@@ -3325,7 +3655,14 @@ class WebtoonImageTranslator(
                 background = cleanedImage,
                 rect = contentRects[index],
                 bgType = bubble.bgType,
-                originalHadOutline = sampled.originalHadOutline
+                originalHadOutline = sampled.originalHadOutline,
+                textChromatic = run {
+                    val c = sampled.textColor
+                    val r = (c shr 16) and 0xFF
+                    val g = (c shr 8) and 0xFF
+                    val b = c and 0xFF
+                    maxOf(r, g, b) - minOf(r, g, b) >= 40
+                }
             )
         }.toMap()
         // 描边诊断：`b0=plain` 背景单色且原文无描边（不加边）/ `b0=busy` 背景多色 /
@@ -3339,7 +3676,14 @@ class WebtoonImageTranslator(
                     background = cleanedImage,
                     rect = contentRects[index],
                     bgType = bubble.bgType,
-                    originalHadOutline = sampled.originalHadOutline
+                    originalHadOutline = sampled.originalHadOutline,
+                    textChromatic = run {
+                        val c = sampled.textColor
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        maxOf(r, g, b) - minOf(r, g, b) >= 40
+                    }
                 )
             }.joinToString(" ")
         )
@@ -3359,20 +3703,37 @@ class WebtoonImageTranslator(
             cleanedImage = cleanedImage,
             cleanedAvailable = cleanedImage != null,
             patchCount = patches.size,
-            cleanedPatchedCount = patches.count { it.fromCleanedImage },
+            // 「清理图生效数」= 从清理图裁的 + 模型重建的：两者对用户都是「背景被真正还原了」，
+            // 模型贴片如果只统计 fromCleanedImage 会被漏掉，提示会误报「未命中」。
+            cleanedPatchedCount = patches.count { it.fromCleanedImage || it.fromModel },
+            modelPatchedCount = patches.count { it.fromModel },
             allSolid = allSolid
         )
     }
 
     /**
-     * 「精细擦字」没生效时给一句明确提示（2026-09-28 用户反馈「有时候不生效」——
+     * 「精细擦字 / 模型擦字」没生效时给一句明确提示（2026-09-28 用户反馈「有时候不生效」——
      * 以前是静默回退到逐气泡贴片，用户只看到效果变差、不知道为什么）。
+     *
+     * 两种档位的提示分开写：用户选了「模型擦字」却在用 OpenCV 的效果，
+     * 光说「精细擦字未命中」会让人以为是自己选错了档。
      */
-    private fun describeCleanupIssue(includeSolid: Boolean, prep: ImageVisualPrep): String? {
+    private fun describeCleanupIssue(engine: EraseEngine, prep: ImageVisualPrep): String? {
+        if (!engine.needsCleanedImage) return null
         // 全纯色气泡主动跳过整页 inpaint，属于速度优化，不是「清理图不可用」。
-        if (!includeSolid || prep.patchCount == 0 || prep.allSolid) return null
+        if (prep.patchCount == 0 || prep.allSolid) return null
+        if (engine.usesModel && prep.modelPatchedCount == 0) {
+            // 模型一枚都没成功（缺模型文件 / ROI 超限 / 推理失败）：说清楚已回落，不静默。
+            return if (prep.cleanedPatchedCount > 0) {
+                "模型擦字未命中，已改用精细擦字"
+            } else {
+                "模型擦字不可用，已改用快速贴片"
+            }
+        }
         return when {
-            !prep.cleanedAvailable -> "精细擦字不可用，已改用快速贴片"
+            !prep.cleanedAvailable ->
+                if (engine.usesModel) "清理图不可用，模型擦字已改用快速贴片" else "精细擦字不可用，已改用快速贴片"
+
             prep.cleanedPatchedCount == 0 -> "精细擦字未命中，已改用快速贴片"
             prep.cleanedPatchedCount < prep.patchCount ->
                 "精细擦字部分生效 ${prep.cleanedPatchedCount}/${prep.patchCount}"
@@ -3506,6 +3867,7 @@ class WebtoonImageTranslator(
 
     companion object {
         private const val TAG = "WebtoonImageTranslator"
+
         private const val LOCAL_BUBBLE_PADDING_RATIO = 0.10f
         private const val LOCAL_BUBBLE_MIN_PADDING_PX = 6f
 
@@ -3575,6 +3937,24 @@ class WebtoonImageTranslator(
          */
         private const val REGION_FIT_MAX_WIDTH_RATIO = 3.0f
         private const val REGION_FIT_MAX_HEIGHT_RATIO = 4.0f
+
+        /**
+         * 排版框**横向**扩张的硬上限（× 字形宽）。
+         *
+         * 用户口径（2026-11-20）：「气泡里的宽度可以放宽一点，**只要不超过气泡框就行**；
+         * 字号和行数最好接近原文」。
+         *
+         * 所以横向允许放宽，但有两道上限同时生效：
+         * 1. 本比例（1.35）—— 相对字形框的硬上限，挡住容器量歪的极端情况；
+         * 2. 气泡区域框本身（[BubbleFitBoxPolicy.confineToBubbleBox]）—— 「不超过气泡框」。
+         *
+         * 曾经锁成 1.0（完全不扩）是为了修「译文戳出椭圆」；但那是容器量到 1.84 倍导致的，
+         * 真正该夹的是气泡框，不是一刀切不让扩。锁 1.0 的副作用是译文比原文长时只能
+         * 多折行或缩字号，与「行数接近原文」直接冲突。
+         *
+         * 纵向不限：行数只由宽度决定，多出来的高度只是让文字块在框内居中。
+         */
+        private const val LAYOUT_FIT_MAX_WIDTH_RATIO = 1.35f
     }
 }
 
@@ -3617,7 +3997,9 @@ class BubbleImageRenderer {
         text: String,
         rect: RectF,
         originalLineHeightPx: Float = 0f,
-        horizontalPaddingEmRatio: Float = 0f
+        horizontalPaddingEmRatio: Float = 0f,
+        /** 行数上限（2026-11-20 行数守卫用）；≤ 0 = 不限（老行为）。 */
+        maxLines: Int = 0
     ): Float {
         val trimmed = text.trim()
         if (trimmed.isBlank() || rect.width() <= 2f || rect.height() <= 2f) return MIN_FONT_SIZE_PX
@@ -3625,7 +4007,7 @@ class BubbleImageRenderer {
         val rectWidth = rect.width()
         return planFontSize(rect.height(), originalLineHeightPx) { size ->
             paint.textSize = size
-            fits(trimmed, paint, contentWidthPx(rectWidth, size, horizontalPaddingEmRatio), rect)
+            fits(trimmed, paint, contentWidthPx(rectWidth, size, horizontalPaddingEmRatio), rect, maxLines)
         }
     }
 
@@ -3727,7 +4109,19 @@ class BubbleImageRenderer {
          * 要不要给旁白/透明底译文描边（2026-09-30 用户要求「白边黑边只在背景有多种颜色
          * 的时候有」）。缺省 true = 与改动前一致。
          */
-        needsStroke: Boolean = true
+        needsStroke: Boolean = true,
+        /**
+         * 原文逐行框（百分比 `[l,t,r,b]`，2026-11-04）：有就按原文行宽比例重排译文；
+         * 没有走贪心（不再把各行拉平成一样宽）。
+         */
+        sourceLineBoxes: List<FloatArray>? = null,
+        /**
+         * 原文行数（2026-11-20 行数守卫）：> 0 时先按它拟合一个「守住行数」的字号，
+         * 缩幅在 [com.manga.translator.overlay.BubbleLineLimit]（0.70）以内就守行数，
+         * 不让「框高富余 → 多折一行 + 字号更大」把短译文拆坏（`정화.` → 「净 / 化。」）。
+         * ≤ 0 = 不启用（竖排/调用方拿不到行数时）。
+         */
+        sourceLineCount: Int = 0
     ): Float {
         val trimmed = text.trim()
         if (trimmed.isBlank() || rect.width() <= 2f || rect.height() <= 2f) return 0f
@@ -3740,12 +4134,48 @@ class BubbleImageRenderer {
         }
         // 画布渲染没有 CSS 内边距 → 只扣画布留白（口径不变）。
         val contentWidth = contentWidthPx(rect.width())
-        val textSize = fixedFontSizePx ?: fitFontSize(trimmed, rect, originalLineHeightPx)
+        val textSize: Float
+        if (fixedFontSizePx != null) {
+            textSize = fixedFontSizePx
+        } else {
+            val loose = fitFontSize(trimmed, rect, originalLineHeightPx)
+            textSize = if (sourceLineCount > 0) {
+                val strict = fitFontSize(trimmed, rect, originalLineHeightPx, maxLines = sourceLineCount)
+                if (strict < loose &&
+                    BubbleLineLimit.keepsStrictLimit(
+                        truncated = false,
+                        strictSizeSp = strict,
+                        looseSizeSp = loose,
+                        shortText = BubbleLineLimit.isShortText(trimmed)
+                    )
+                ) {
+                    strict
+                } else {
+                    loose
+                }
+            } else {
+                loose
+            }
+        }
         val paint = newTextPaint(textSize)
+        // 标点挤压（2026-11-19，与 DOM 覆盖层同口径）：居中文本的全角标点按半宽渲染
+        //（halt 变体）。全角句号字身格整宽、字形只占左下角，居中按整格算会把文字
+        // 视觉推向一侧（用户：「其实是有个句号，所以让本来居中的文字看起来不居中了」）。
+        // 字体不支持 halt 时静默回退整宽。在拟合**之后**设置：halt 让标点变窄，
+        // 实际绘制只会比拟合测量更窄（多留白而不会溢出），方向安全。
+        if (TextAlignment.normalize(alignment) == TextAlignment.CENTER) {
+            paint.fontFeatureSettings = com.manga.translator.overlay.HALT_FONT_FEATURE
+        }
         val greedyLayout = buildLayout(trimmed, paint, contentWidth, alignment)
         // 像素感知均衡断行（2026-10-14）：字号已定，把「贪心断行」换成「词边界 + 像素宽均衡」。
         // 行数保持不变（行数变了高度就变、字号拟合失效）；断不开（无解/单行/已含换行）保持贪心。
-        val balancedText = balancedDrawText(trimmed, paint, contentWidth, greedyLayout.lineCount)
+        val balancedText = balancedDrawText(
+            trimmed,
+            paint,
+            contentWidth,
+            greedyLayout.lineCount,
+            sourceLineBoxes
+        )
         val layout = if (balancedText != null) buildLayout(balancedText, paint, contentWidth, alignment) else greedyLayout
         val strokeText = balancedText ?: trimmed
 
@@ -3815,7 +4245,8 @@ class BubbleImageRenderer {
         text: String,
         paint: TextPaint,
         contentWidth: Int,
-        lineCount: Int
+        lineCount: Int,
+        sourceLineBoxes: List<FloatArray>? = null
     ): String? {
         if (text.indexOf('\n') >= 0 || lineCount <= 1 || contentWidth <= 8) return null
         val width = contentWidth.toFloat()
@@ -3823,7 +4254,8 @@ class BubbleImageRenderer {
             text = text,
             lineCount = lineCount,
             maxWidthPx = width,
-            measure = { value -> paint.measureText(value) }
+            measure = { value -> paint.measureText(value) },
+            lineWidthRatios = BalancedLineBreaker.lineWidthRatios(sourceLineBoxes, lineCount)
         ) ?: return null
         val joined = rows.joinToString("\n")
         val greedy = BalancedLineBreaker.countGreedyLines(
@@ -3853,8 +4285,9 @@ class BubbleImageRenderer {
         return (rectWidthPx - TEXT_MARGIN_PX * 2 - padding * 2).toInt().coerceAtLeast(8)
     }
 
-    private fun fits(text: String, paint: TextPaint, contentWidth: Int, rect: RectF): Boolean {
+    private fun fits(text: String, paint: TextPaint, contentWidth: Int, rect: RectF, maxLines: Int = 0): Boolean {
         val layout = buildLayout(text, paint, contentWidth)
+        if (maxLines > 0 && layout.lineCount > maxLines) return false
         return layout.height <= rect.height() - 2f && widestLine(layout) <= contentWidth
     }
 

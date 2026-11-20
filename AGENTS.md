@@ -14,6 +14,11 @@
 - 自动继续实现 `TodoList.md` 中未完成项，直到当前轮次可落地部分完成。
 - 所有需要人工处理的事项（检查软件效果等）统一写入 `HumanTODO.md`。
 - `HumanTODO.md` 不存在则创建，存在则追加，不覆盖已有条目。
+- **每轮代码改动完成后（2026-11-19 用户要求，长期生效）**：
+  `./gradlew :app:assembleDebug` 构建，然后
+  `adb -s <serial> install -r app/build/outputs/apk/debug/app-debug.apk`
+  安装到已连接的模拟器/设备并启动 app，让用户直接验证。
+  只允许 `install -r`（保数据），禁止卸载重装；沿用第 5 节安全规则。
 
 ## 3. 项目补充说明
 

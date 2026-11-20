@@ -158,6 +158,10 @@ fun LauncherScreen(
     // 首页源语言没有「自动识别」：网页里的 auto 是浏览器独立 pref（2026-11-01），
     // 不改写首页设置；首页/悬浮球仍然只按用户选择的具体语言。
     var lowQualityVisionOcr by remember { mutableStateOf(repo.isLowQualityVisionOcrEnabled()) }
+    // 翻译质量增强（2026-11-12，独立 pref）：跨页上下文 / 带图翻译。
+    // 都不属于 API 档案 —— 切换配置档案不应重置翻译行为偏好。
+    var historyContext by remember { mutableStateOf(repo.isTranslationHistoryContextEnabled()) }
+    var visionContext by remember { mutableStateOf(repo.isTranslationVisionContextEnabled()) }
     // 多模态重读的档案选择（2026-10-14 深夜定稿）：空 = 跟随翻译配置；选了就用那个档案的
     // 厂商 / Base URL / Key —— 翻译选 ML Kit 时也能单独选一个云端档案给重读用。
     // 复用 lastOcrProfileName 指针：重命名/删除档案时 SettingsRepository 已维护它。
@@ -318,6 +322,43 @@ fun LauncherScreen(
                         onClick = { baiduSheetOpen = true }
                     )
                 }
+            }
+
+            // 翻译质量（2026-11-12）：不换引擎/模型的提示词级增强。
+            // 跨页上下文参考 BallonsTranslator「+翻译历史」；带图翻译参考
+            // manga-image-translator chatgpt_2stage 的 stage2_send_image。
+            SectionTitle("翻译质量")
+            MtCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(0.dp)) {
+                MtPrefSwitchRow(
+                    name = "跨页上下文",
+                    hint = "",
+                    checked = historyContext,
+                    onCheckedChange = {
+                        historyContext = it
+                        repo.setTranslationHistoryContextEnabled(it)
+                    },
+                    helpTitle = "跨页上下文",
+                    helpText = "翻译新页时，把最近几页已定稿的译文一并参考，让人名、代词（他/她）、" +
+                        "称呼与语气保持前后一致。\n\n" +
+                        "· 按站点隔离，别的站的剧情不会带进来\n" +
+                        "· 只影响缓存未命中的新句，已翻过的句子不变\n" +
+                        "· 仅云端翻译引擎生效；关闭后立即恢复旧行为"
+                )
+                MtDivider()
+                MtPrefSwitchRow(
+                    name = "带图翻译",
+                    hint = "",
+                    checked = visionContext,
+                    onCheckedChange = {
+                        visionContext = it
+                        repo.setTranslationVisionContextEnabled(it)
+                    },
+                    helpTitle = "带图翻译",
+                    helpText = "翻译请求会附带当前页图像，帮助模型理解说话人性别（他/她）、场景与拟声词样式。\n\n" +
+                        "· 需要翻译模型本身支持视觉（多模态）\n" +
+                        "· 模型不支持时自动改纯文本，不会报错\n" +
+                        "· 仅云端翻译引擎生效；会增加一些耗时与流量"
+                )
             }
 
             // 多模态重读（2026-10-14 定稿）：与 OCR 服务同级的独立区块。
@@ -1658,14 +1699,22 @@ private fun MtInputField(
  * 设置卡里的通用开关行（2026-10-14）：左侧「名称 + 副标题」、右侧开关（[MtSwitch]）。
  * 行内边距与 [MtListRow] 对齐（左 16 / 右 12），名称也用 13sp 次级色 ——
  * 改版前没这层 padding，文字直接贴卡片边（首页「太丑」的主因之一）。
+ *
+ * 2026-11-12（用户反馈「翻译质量的小字太挤」）：新增问号帮助模式 —— 传 [helpText]
+ * 时不显示常驻副标题，名称旁出现「?」小圆点，点开弹说明框；说明可以写长，
+ * 行高恢复紧凑。
  */
 @Composable
 private fun MtPrefSwitchRow(
     name: String,
     hint: String,
     checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    onCheckedChange: (Boolean) -> Unit,
+    /** 非空 = 问号帮助模式：常驻副标题隐藏，点「?」弹出该说明。 */
+    helpTitle: String? = null,
+    helpText: String? = null
 ) {
+    var helpOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1675,11 +1724,48 @@ private fun MtPrefSwitchRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = name, fontSize = 13.sp, color = MtColors.TextSecondary)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(text = name, fontSize = 13.sp, color = MtColors.TextSecondary)
+                if (helpText != null) {
+                    androidx.compose.foundation.layout.Box(
+                        modifier = Modifier
+                            .padding(start = 6.dp)
+                            .size(16.dp)
+                            .background(
+                                color = MtColors.TextTertiary.copy(alpha = 0.25f),
+                                shape = androidx.compose.foundation.shape.CircleShape
+                            )
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { helpOpen = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "?",
+                            fontSize = 10.sp,
+                            lineHeight = 10.sp,
+                            color = MtColors.TextSecondary
+                        )
+                    }
+                }
+            }
             Box(modifier = Modifier.height(2.dp))
-            Text(text = hint, fontSize = 11.sp, color = MtColors.TextTertiary)
+            if (helpText == null) {
+                Text(text = hint, fontSize = 11.sp, color = MtColors.TextTertiary)
+            }
         }
         MtSwitch(checked = checked, onCheckedChange = onCheckedChange)
+    }
+    if (helpOpen && helpText != null) {
+        AlertDialog(
+            onDismissRequest = { helpOpen = false },
+            title = { Text(helpTitle ?: name) },
+            text = { Text(helpText) },
+            confirmButton = {
+                TextButton(onClick = { helpOpen = false }) { Text("知道了") }
+            }
+        )
     }
 }
 

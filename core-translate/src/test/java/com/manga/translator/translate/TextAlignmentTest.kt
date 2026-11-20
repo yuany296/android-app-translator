@@ -40,11 +40,56 @@ class TextAlignmentTest {
     }
 
     @Test
+    fun measuredAlignFixtureRightBubbleIsRight() {
+        // `.verify/web/align.png` 右组实测行框（2026-11-11 重新生成）：
+        // 右边缘 787/785/783（差 4px），左边缘 343/518/735（参差）。
+        val blocks = listOf(
+            line(343f, 583f, 787f, 638f),
+            line(518f, 658f, 785f, 713f),
+            line(735f, 734f, 783f, 788f)
+        )
+        assertEquals(TextAlignment.RIGHT, TextAlignment.infer(blocks, 900f))
+    }
+
+    @Test
+    fun measuredAlignFixtureCenterBubbleIsCenter() {
+        // `.verify/web/align.png` 居中组实测行框：中心线 450.5/449.5/452（差 2.5px）。
+        val blocks = listOf(
+            line(228f, 1023f, 673f, 1078f),
+            line(355f, 1098f, 544f, 1152f),
+            line(369f, 1173f, 535f, 1228f)
+        )
+        assertEquals(TextAlignment.CENTER, TextAlignment.infer(blocks, 900f))
+    }
+
+    @Test
     fun shortLineCenteredInsideLongLineIsCenterAligned() {
         // 参考项目特别强调的排版：长行 + 居中短行；左右边缘都不齐但中心线很稳
         val blocks = listOf(
             line(100f, 100f, 700f, 160f),
             line(320f, 170f, 480f, 230f)
+        )
+        assertEquals(TextAlignment.CENTER, TextAlignment.infer(blocks, 800f))
+    }
+
+    @Test
+    fun bothEdgesStableWithWidthDifferenceIsCenterNotLeft() {
+        // 2026-11-12 用户报「居中被判成左右对齐」：两侧边缘都在容差内（OCR 行框略松时
+        // 居中/满宽文本就是这样），旧版仅凭行宽差 > 0.75×行高就判左对齐。
+        // 新口径：判左右对齐必须对侧边缘确实不齐；两侧都齐 → 居中。
+        val blocks = listOf(
+            line(80f, 100f, 700f, 160f),
+            line(80f, 170f, 645f, 230f)
+        )
+        assertEquals(TextAlignment.CENTER, TextAlignment.infer(blocks, 800f))
+    }
+
+    @Test
+    fun bothEdgesStableMirroredIsCenterNotRight() {
+        // 镜像场景：右边缘齐、左边缘也基本齐（容差内）→ 居中，不再判右对齐。
+        val blocks = listOf(
+            line(155f, 100f, 700f, 160f),
+            line(100f, 170f, 700f, 230f)
         )
         assertEquals(TextAlignment.CENTER, TextAlignment.infer(blocks, 800f))
     }
@@ -77,9 +122,11 @@ class TextAlignmentTest {
                 800f
             )
         )
-        // 左右都不齐、中心也不齐 → 落到「取分布最稳的那个」兜底规则（这里是左边缘最稳）
+        // 2026-11-20 收紧（用户复测「有些地方文字偏左」）：左右中心都不齐时，老兜底
+        // 「取分布最稳的那个」会把 OCR 行框噪声放大成对齐决定；现在边缘不在容差内
+        // 一律保守判居中。
         assertEquals(
-            TextAlignment.LEFT,
+            TextAlignment.CENTER,
             TextAlignment.infer(
                 listOf(line(50f, 0f, 200f, 60f), line(500f, 70f, 700f, 130f)),
                 800f
