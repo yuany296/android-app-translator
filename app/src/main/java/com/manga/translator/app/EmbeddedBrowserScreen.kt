@@ -3873,7 +3873,11 @@ private suspend fun runTranslationSession(
             topStripHeightPx = seam.topHPx,
             sourceWidthPx = seam.sourceWidthPx,
             sourceHeightPx = seam.sourceHeightPx,
-            bubbles = seam.bubbles
+            bubbles = seam.bubbles,
+            // 两侧被顶掉的半块 id（2026-11-21）：渲染层按接缝生命周期持续抑制，
+            // 场景重贴（滚动回看）不会再把半块画回来（真机「重影」根修）。
+            ownBubbleIds = seam.ownBubbleIds,
+            nextBubbleIds = seam.nextBubbleIds
         )
         val decoded = decodeJsJsonResult(webView.evaluateJavascriptSuspend(applySeamSceneJs(json), what = "seam_scene"))
         val ok = decoded?.optBoolean("ok") == true
@@ -4155,6 +4159,38 @@ private suspend fun runTranslationSession(
     }
 
     /**
+     * 下一张图的场景已渲染时，把接缝带的 `next_bubble_ids` 换成它场景里**真实存在**的 id
+     * （几何解析见 [SeamNextBubbleResolver]）。正向顺序（下一张还没翻）原样返回。
+     */
+    fun resolveNextBubbleIds(
+        image: ScannedImage,
+        nextImage: ScannedImage,
+        seam: SeamBandScene
+    ): SeamBandScene {
+        val nextScene = renderedScenes[nextImage.src] ?: return seam
+        val resolved = SeamNextBubbleResolver.resolve(
+            payloadNextIds = seam.nextBubbleIds,
+            nextScene = nextScene,
+            bandLeftPx = seam.bandLeftPx,
+            bandTopPx = seam.bandTopPx,
+            bandWidthPx = seam.bandWidthPx,
+            bandHeightPx = seam.bandHeightPx,
+            topHPx = seam.topHPx,
+            ownSourceWidthPx = seam.sourceWidthPx,
+            ownSourceHeightPx = seam.sourceHeightPx,
+            nextSourceHeightPx = nextImage.height
+        )
+        if (resolved == seam.nextBubbleIds) return seam
+        Log.d(
+            TAG,
+            "seam_next_ids_resolve own=${image.id} next=${nextImage.id} " +
+                "payload=${seam.nextBubbleIds} resolved=$resolved " +
+                "scene=${nextScene.bubbles.joinToString(prefix = "[", postfix = "]") { it.id }}"
+        )
+        return seam.copy(nextBubbleIds = resolved)
+    }
+
+    /**
      * 一张图的场景贴好之后要做的事（普通路径与「原文 → 翻译」贴回路径共用）。
      *
      * 1. 先摘**排队中**的半块：这张图的场景已经上屏，摘它才安全；
@@ -4165,19 +4201,25 @@ private suspend fun runTranslationSession(
     suspend fun afterScenePlaced(image: ScannedImage, nextImage: ScannedImage?, seam: SeamBandScene?) {
         suppressSeamHalves(image.id)
         if (seam == null || nextImage == null || !useDom) return
-        seamBySrc[image.src] = PendingSeam(scene = seam, nextSrc = nextImage.src)
+        // 倒序处理的残影根修（2026-11-21）：下一张图**先于**本图翻译时，它的场景里没有
+        // 移交半块（那时 `topH=0`，`c*` 命名空间不存在），顶边截断泡是它自己 OCR 的
+        // `b*` 气泡 —— payload 的 `next_bubble_ids` 指向不存在的节点，下半块永远摘不掉，
+        // 「单页截页的识别结果」就叠在接缝带上了（真机 RIDI「有重影」现场）。
+        // 这里按几何把下一侧 id 解析成已渲染场景里真实存在的那些。
+        val effectiveSeam = resolveNextBubbleIds(image, nextImage, seam)
+        seamBySrc[image.src] = PendingSeam(scene = effectiveSeam, nextSrc = nextImage.src)
         while (seamBySrc.size > MAX_RENDERED_SCENES) {
             seamBySrc.remove(seamBySrc.keys.first())
         }
         val own = seamSuppress.getOrPut(image.id) { mutableListOf() }
-        own += seam.ownBubbleIds
+        own += effectiveSeam.ownBubbleIds
         val next = seamSuppress.getOrPut(nextImage.id) { mutableListOf() }
-        next += seam.nextBubbleIds
-        if (dispatchSeamScene(image.id, nextImage.id, seam)) {
+        next += effectiveSeam.nextBubbleIds
+        if (dispatchSeamScene(image.id, nextImage.id, effectiveSeam)) {
             suppressSeamHalves(image.id)
         } else {
-            own.removeAll(seam.ownBubbleIds.toSet())
-            next.removeAll(seam.nextBubbleIds.toSet())
+            own.removeAll(effectiveSeam.ownBubbleIds.toSet())
+            next.removeAll(effectiveSeam.nextBubbleIds.toSet())
             if (own.isEmpty()) seamSuppress.remove(image.id)
             if (next.isEmpty()) seamSuppress.remove(nextImage.id)
         }
@@ -6245,12 +6287,7 @@ private fun BrowserHistoryRow(
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = buildString {
-                    append(BrowserHistoryRepository.urlWithoutScheme(entry.url))
-                    append(" · 访问 ")
-                    append(entry.visitCount)
-                    append(" 次")
-                },
+                text = BrowserHistoryRepository.urlWithoutScheme(entry.url),
                 fontSize = 12.sp,
                 color = MtColors.TextTertiary,
                 maxLines = 1,

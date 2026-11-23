@@ -237,6 +237,20 @@ class MlKitLocalTextDetector : LocalTextDetector {
                             )
                         }
                     }.takeIf { it.isNotEmpty() }
+                    // 逐行**四角点**（ML Kit Text Recognition v2，2026-11-21）：
+                    // 斜排/透视的文字本来就有真实四边形，旧实现只取了轴对齐 boundingBox
+                    // → 下游没有 polygon/倾角：画在斜置面板上的台词被拍平
+                    // （用户：「最后的译文是平的，没有倾斜度，也没有透视形变」），
+                    // 多行块还会被墨迹估计的各向异性闸拒掉（3 行块长宽比 < 2）。
+                    // cornerPoints 顺序 = [左上, 右上, 右下, 左下]，与 QuadPoint 约定一致。
+                    val lineQuads = block.lines.mapNotNull { line ->
+                        val corners = line.cornerPoints
+                        if (corners == null || corners.size != 4) return@mapNotNull null
+                        corners.map { corner ->
+                            QuadPoint(corner.x.toFloat(), corner.y.toFloat())
+                        }
+                    }
+                    val blockPolygon = blockQuadFromLines(lineQuads)
                     val elements = block.lines.flatMapIndexed { lineIndex, line ->
                         line.elements.mapNotNull { element ->
                             val elementBox = element.boundingBox ?: return@mapNotNull null
@@ -266,7 +280,10 @@ class MlKitLocalTextDetector : LocalTextDetector {
                         // 逐行框（检测图坐标）：行高中位数 = 原文行高基线、
                         // 行框并集 = 真实字形区。
                         lineBoxes = lineBoxes,
-                        elements = elements
+                        elements = elements,
+                        // 文字四边形（检测图坐标，2026-11-21）：只有真的斜了才带出
+                        // （轴对齐块保持 null，与改动前完全一致）。
+                        polygon = blockPolygon
                     )
                 }
                 // 同行归并（2026-11-20，issue② 终修的源头层）：爆炸泡被切片接缝横切时，
@@ -321,7 +338,7 @@ class MlKitLocalTextDetector : LocalTextDetector {
                     )
                 }
                 splitWorkBlocks.map { block ->
-                    TextBlock(
+                    val scaled = TextBlock(
                         id = block.id,
                         text = block.text,
                         left = offsetX + block.left / scale,
@@ -346,7 +363,29 @@ class MlKitLocalTextDetector : LocalTextDetector {
                                 bottom = offsetY + element.bottom / scale
                             )
                         },
+                        // 四边形同一套缩放/偏移（2026-11-21）。
+                        polygon = block.polygon?.map { point ->
+                            QuadPoint(
+                                x = offsetX + point.x / scale,
+                                y = offsetY + point.y / scale
+                            )
+                        },
                         splitGroupId = block.splitGroupId
+                    )
+                    scaled
+                }
+                .also { scaledBlocks ->
+                    // 四边形诊断（2026-11-21）：倾斜文字靠 ML Kit 的 cornerPoints 带出，
+                    // 但不同语言包/版本未必都给 —— 有 quads=0 的日志就能立刻判断
+                    // 「识别器没给四边形」还是「下游把它丢了」。
+                    val withQuad = scaledBlocks.count { it.polygon != null }
+                    Log.d(
+                        TAG,
+                        "mlkit_quads blocks=${scaledBlocks.size} quads=$withQuad " +
+                            scaledBlocks.take(3).joinToString(" ") { block ->
+                                "[" + block.text.replace('\n', '⏎').take(10) +
+                                    " lines=${block.lineBoxes?.size ?: 0} quad=${block.polygon != null}]"
+                            }
                     )
                 }
             }.getOrElse { err ->
@@ -365,6 +404,33 @@ class MlKitLocalTextDetector : LocalTextDetector {
         return recognizers.computeIfAbsent(key) { createRecognizer(it) }
     }
 
+    /**
+     * 逐行四角点 → 块四边形（2026-11-21，倾斜文字）。
+     *
+     * 多行块用「最上一行的上边 + 最下一行的下边」拼成块四边形：透视下上下两行
+     * 的边并不平行，四边形能同时表达倾斜与透视（下游 `polygon` 会做遮罩裁剪与
+     * 文字倾角反推）。轴对齐（|倾角| < [MIN_QUAD_TILT_DEG]）返回 null —— 正常
+     * 横排块保持老的轴对齐路径，避免识别噪声把盖板/排版框带歪。
+     */
+    private fun blockQuadFromLines(lineQuads: List<List<QuadPoint>>): List<QuadPoint>? {
+        if (lineQuads.isEmpty()) return null
+        val quad = if (lineQuads.size == 1) {
+            lineQuads[0]
+        } else {
+            val top = lineQuads.minByOrNull { it[0].y } ?: return null
+            val bottom = lineQuads.maxByOrNull { it[3].y } ?: return null
+            listOf(top[0], top[1], bottom[2], bottom[3])
+        }
+        if (quad.size != 4) return null
+        val angleDeg = Math.toDegrees(
+            kotlin.math.atan2(
+                (quad[1].y - quad[0].y).toDouble(),
+                (quad[1].x - quad[0].x).toDouble()
+            )
+        ).toFloat()
+        return if (kotlin.math.abs(angleDeg) >= MIN_QUAD_TILT_DEG) quad else null
+    }
+
     private fun createRecognizer(sourceLanguageId: String): TextRecognizer {
         return when (sourceLanguageId.lowercase()) {
             "ja", "jpn", "japanese", "日文" -> TextRecognition.getClient(JapaneseTextRecognizerOptions.Builder().build())
@@ -377,6 +443,9 @@ class MlKitLocalTextDetector : LocalTextDetector {
     private companion object {
         const val TAG = "MlKitLocalDetector"
         const val MAX_EDGE = 1280
+
+        /** 块四边形的最小倾角：低于它按轴对齐处理（老路径）。 */
+        const val MIN_QUAD_TILT_DEG = 2.0f
 
         /** 分块检测的最大并行线程数（块数上限即 3，线程数不超过它）。 */
         const val MAX_TILE_THREADS = 3

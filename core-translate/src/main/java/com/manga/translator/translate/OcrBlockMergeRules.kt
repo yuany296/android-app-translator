@@ -101,6 +101,39 @@ object OcrBlockMergeRules {
     /** 间距上限相对平均行高的比例（参考项目合并 1.2×、段内拆分 1.1×，取更严的 1.1）。 */
     const val LINE_GAP_MAX_RATIO = 1.1f
 
+    /**
+     * 「标点尾巴碎片」的字符上限（2026-11-22）：`……？` 这类尾巴被 OCR 单独成块时
+     * 通常只有 1~4 个字符，超过它就不当尾巴碎片（防误吞真短句）。
+     */
+    const val PUNCT_FRAGMENT_MAX_CHARS = 6
+
+    /** 「标点尾巴碎片」的字符集：省略号/句读/问叹号/引号收尾，不含任何实义字符。 */
+    private val PUNCT_FRAGMENT_CHAR = Regex("[\\s…‥⋯.。,，、!！?？~～:：;；·・'\"“”‘’」』》〉]")
+
+    /**
+     * 标点尾巴碎片与正文之间的**行方向间距上限**（相对**正文块**的行高，2026-11-23）。
+     *
+     * 为什么不能沿用 [LINE_GAP_MAX_RATIO]（1.1）配 avgLineHeight：碎片框里只有点号和
+     * 问号，`框高 ÷ 行数` 只有正文的五六成，把它算进平均值分母后上限被**压到 0.6×正文行高**
+     * —— 正常挂在段落末尾下方一行处的 `……？`（间距 ≈ 1.0×正文行高）必拒，于是尾巴
+     * 自己成了一个小气泡：正文框不含它 → 原文留在画面上（用户 2026-11-23 截图：
+     * 译文下面还挂着一行「…？」），字号也被小框压扁。
+     *
+     * 分母改用 `max(两块行高)` = 正文行高，上限 1.5 —— 仍是「贴着末尾」的量级，
+     * 隔一整行以上的下一段（≥ 2×行高）依旧进不来。
+     */
+    const val PUNCT_FRAGMENT_GAP_MAX_RATIO = 1.5f
+
+    /**
+     * 纯标点尾巴碎片判定：文本去掉空白后只剩 1~[PUNCT_FRAGMENT_MAX_CHARS] 个
+     * 标点/省略号字符（`……`、`…?`、`！！` 这类），不含任何实义字符。
+     */
+    fun isPunctuationFragmentText(text: String): Boolean {
+        val stripped = text.replace(Regex("\\s+"), "")
+        if (stripped.isEmpty() || stripped.length > PUNCT_FRAGMENT_MAX_CHARS) return false
+        return stripped.all { PUNCT_FRAGMENT_CHAR.matches(it.toString()) }
+    }
+
     /** 行内分支：沿行方向的重叠至少是较矮块的这个比例（参考项目 `lineOverlap ≥ 0.5 × min(h)`）。 */
     const val LINE_OVERLAP_MIN_RATIO = 0.5f
 
@@ -143,13 +176,27 @@ object OcrBlockMergeRules {
         }
         val verticalA = TextLineGeometry.isVerticalColumn(a)
         val verticalB = TextLineGeometry.isVerticalColumn(b)
+        // 标点尾巴碎片（2026-11-22 第三轮，用户「……和问号还是没进框」）：
+        // `……?` 尾巴块的框里只有点和问号 —— 高宽比**没有语义**，却常被
+        // [TextLineGeometry.isVerticalColumn] 误判成「竖排列」（点在字身中部、
+        // 问号瘦高，框很容易高 ≥ 2×宽），于是与横排正文撞上 ORIENTATION 拒绝，
+        // 连后面的碎片例外都走不到。所以取向判定之前先算**文本**碎片对，
+        // 碎片对不再拿取向当证据。
+        val punctFragmentTailPair =
+            isPunctuationFragmentText(a.text) != isPunctuationFragmentText(b.text)
         val columnPair = looksLikeColumnPair(a, b)
         // 「一块竖排、一块横排」按定义不是同一段 —— 除非它们构成「并排的列」
         // （横向几乎不重叠 + 合起来竖长）。这与 planner 现口径一致。
-        if (verticalA != verticalB && !columnPair) {
+        if (verticalA != verticalB && !columnPair && !punctFragmentTailPair) {
             return reject(OcrMergeReason.ORIENTATION, a, b, vertical = false)
         }
-        val vertical = (verticalA && verticalB) || columnPair
+        // 碎片对里两块取向矛盾时按**横排**量（正文块几乎总是横排；竖排正文旁挂
+        // 纯标点尾巴的形态现实中不存在，不值得为它保留竖排框架）。
+        val vertical = if (punctFragmentTailPair) {
+            verticalA && verticalB
+        } else {
+            (verticalA && verticalB) || columnPair
+        }
         if (rotationDelta(a, b) > ROTATION_MAX_DEG) {
             return reject(OcrMergeReason.ORIENTATION, a, b, vertical)
         }
@@ -161,6 +208,10 @@ object OcrBlockMergeRules {
         val minLineHeight = min(lineHeightA, lineHeightB)
         val maxLineHeight = max(lineHeightA, lineHeightB)
         val gapLimit = avgLineHeight * LINE_GAP_MAX_RATIO
+        // 标点尾巴碎片用**正文行高**做间距分母（见 [PUNCT_FRAGMENT_GAP_MAX_RATIO]）：
+        // 碎片自己的行高只有正文的五六成，混进平均值会把上限压得更严，尾巴永远进不了框。
+        val fragmentGapLimit = maxLineHeight * PUNCT_FRAGMENT_GAP_MAX_RATIO
+        val effectiveGapLimit = if (punctFragmentTailPair) fragmentGapLimit else gapLimit
 
         // 字号闸（参考项目 `heightRatio < 0.65` → 不合并）。
         //
@@ -183,7 +234,13 @@ object OcrBlockMergeRules {
         }
         val stackGap = if (vertical) horizontalGap(a, b) else verticalGap(a, b)
         val columnStacked = lineEdgesMatch && stackGap <= minLineHeight * COLUMN_STACK_GAP_MAX_RATIO
-        if (minLineHeight / maxLineHeight < FONT_SCALE_MIN_RATIO && !columnStacked) {
+        // 标点尾巴碎片例外（2026-11-22，用户反馈「……和问号识别到了，但框没有包含它」）：
+        // `……？` 这类尾巴被 OCR 单独成块时，省略号的点在字身中部、块框只有正文的
+        // 五六成高 → FONT_SCALE（0.65 闸）必拒 → 尾巴渲染成独立小气泡，盖板没盖住的
+        // 原文字脚整段露出来。判据：恰有一方是纯标点尾巴（上方 [punctFragmentTailPair]），
+        // 且行方向间距贴着段落上限（紧接在前一段末尾）；两块都是纯标点（两条尾巴）不适用。
+        val punctFragmentPair = punctFragmentTailPair && stackGap <= effectiveGapLimit
+        if (minLineHeight / maxLineHeight < FONT_SCALE_MIN_RATIO && !columnStacked && !punctFragmentPair) {
             return reject(OcrMergeReason.FONT_SCALE, a, b, vertical, gapLimit, avgLineHeight)
         }
 
@@ -221,7 +278,7 @@ object OcrBlockMergeRules {
         // 且 inlineGap < 1.2·avgH（我们取 1.1）。
         val overlapEnough = lineOverlap >= minLineExtent * LINE_OVERLAP_MIN_RATIO
         val baselineOk = baselineResidual <= avgLineHeight * BASELINE_MAX_RATIO
-        val inlineGapOk = inlineGap < gapLimit
+        val inlineGapOk = inlineGap < effectiveGapLimit
         if (overlapEnough && baselineOk && inlineGapOk) {
             return decision.copy(merge = true, reason = OcrMergeReason.INLINE)
         }
@@ -229,7 +286,7 @@ object OcrBlockMergeRules {
         // ---- 分支 2：堆叠（段落里的上下行）----
         // 参考项目 `shouldMergeLocalPaddleParagraphLines`：**lineGap** < 1.2·avgH 是硬条件
         // （行距过大 = 空行分段），再要求宽度比 + 边缘/中心对齐。
-        if (lineGap >= gapLimit) {
+        if (lineGap >= effectiveGapLimit) {
             // 行方向重叠很足、但基线对不上、行内间隙也不大 —— 这是「同一行被切成两块、
             // 基线歪了」的形态，单独给一个稳定的拒绝原因便于日志排查；其余按间距拒绝。
             return decision.copy(
@@ -237,7 +294,9 @@ object OcrBlockMergeRules {
                     OcrMergeReason.BASELINE
                 } else {
                     OcrMergeReason.GAP
-                }
+                },
+                gapPx = lineGap,
+                lineHeightPx = if (punctFragmentTailPair) maxLineHeight else avgLineHeight
             )
         }
 
@@ -249,11 +308,13 @@ object OcrBlockMergeRules {
         }
         val centerClose = centerOffset <= maxInlineExtent * CENTER_CLOSE_MAX_RATIO
         // 参考项目的第 8 条拒绝：中心不近、行内重叠也不足 → 不是一个段落。
+        // 标点尾巴碎片例外：尾巴常挂在段落末尾的一角（居中判定靠不上），
+        // FONT_SCALE/间距两道闸已经过了，这里不再按对齐拒绝。
         val inlineOverlapRatio = inlineOverlap / minInlineExtent.coerceAtLeast(1f)
-        if (!centerClose && inlineOverlapRatio <= INLINE_OVERLAP_ACCEPT_RATIO) {
+        if (!centerClose && inlineOverlapRatio <= INLINE_OVERLAP_ACCEPT_RATIO && !punctFragmentPair) {
             return decision.copy(reason = OcrMergeReason.ALIGNMENT)
         }
-        if (!sameKnownRegion && !centerClose) {
+        if (!sameKnownRegion && !centerClose && !punctFragmentPair) {
             // 边缘对齐（行内方向两端任一端对齐即算）。
             val edgeAligned = if (vertical) {
                 abs(a.top - b.top) <= edgeTolerance || abs(a.bottom - b.bottom) <= edgeTolerance

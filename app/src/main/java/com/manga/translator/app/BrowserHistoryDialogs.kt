@@ -36,7 +36,7 @@ import java.util.Locale
  * 浏览历史详情（2026-11-02）。
  *
  * 历史行只有 56dp，标题/URL 必然被省略；长按打开这里看完整内容：
- * 完整 URL、完整标题、首次/最近访问、访问次数，并可复制/删除。
+ * 完整 URL、完整标题、首次/最近访问，并可复制/删除。
  */
 @Composable
 internal fun BrowserHistoryDetailDialog(
@@ -78,7 +78,6 @@ internal fun BrowserHistoryDetailDialog(
                     "页面标题",
                     entry.title.ifBlank { "未记录（页面没有给出标题）" }
                 )
-                HistoryDetailRow("访问次数", "${entry.visitCount} 次")
                 HistoryDetailRow(
                     "首次访问",
                     formatHistoryDetailTime(

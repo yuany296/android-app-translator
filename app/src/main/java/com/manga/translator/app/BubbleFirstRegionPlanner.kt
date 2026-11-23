@@ -286,11 +286,31 @@ class BubbleFirstRegionPlanner {
                 .joinToString(separator = " ") { it.text.trim() }
         }.trim()
         if (orderedText.isBlank()) return null
-        // 逐行框：块像素 → 百分比（口径同 x/y/w/h）。ML Kit 块自带每行 boundingBox；
-        // Paddle / 远程 OCR 没有时为 null，下游走「块框 ÷ 行数 + 墨迹收紧」老路径。
-        val lineBoxesPercent = blocks.flatMap { block -> block.lineBoxes.orEmpty() }
+        // 原文行数：**视觉行数**（同一行被检测器切成多块时只算一行 —— 用块数会把
+        // 原字高估小，译文跟着变小；2026-09-28 用户反馈「字号感觉小了」）。
+        // 竖排按 1 行处理，竖排字高跟框宽走。
+        //
+        // 逐行框（2026-11-21）：块像素 → 百分比（口径同 x/y/w/h）。ML Kit 块自带每行
+        // boundingBox；Paddle 的合并块这轮也带出来了。两件事必须**同源**：
+        // - 行框先按视觉行去重（同一行被切成两块时取并集），去重后的条数就是行数；
+        // - 只有**每个块都带行框**时才用这套数据，否则退回「块框 ÷ 行数 + 墨迹收紧」。
+        //   半套行框（一部分块有、一部分没有）会让行数按视觉行算、行框只来自其中几块 →
+        //   字号量偏、`maskRect` 只盖住那几行，其余行的字从盖板两侧露出（模拟器实测：
+        //   4 行泡只拿到 2 行框，行尾露韩文、还多折一行）。
+        val allLineBoxes = blocks.flatMap { block -> block.lineBoxes.orEmpty() }
             .filter { it.size >= 4 }
-            .map { lb ->
+        val dedupedLineBoxes = if (!verticalLayout && blocks.all { !it.lineBoxes.isNullOrEmpty() }) {
+            com.manga.translator.translate.TextLayoutMetrics.dedupeLineBoxes(allLineBoxes, vertical = false)
+        } else {
+            emptyList()
+        }
+        val visualLineCount = when {
+            verticalLayout -> 1
+            dedupedLineBoxes.isNotEmpty() -> dedupedLineBoxes.size
+            else -> com.manga.translator.translate.TextLayoutMetrics.countVisualLines(blocks)
+        }
+        val lineBoxesPercent = if (dedupedLineBoxes.isNotEmpty()) {
+            dedupedLineBoxes.map { lb ->
                 floatArrayOf(
                     (lb[0] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
                     (lb[1] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f),
@@ -298,7 +318,21 @@ class BubbleFirstRegionPlanner {
                     (lb[3] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f)
                 )
             }
-            .takeIf { it.isNotEmpty() }
+        } else if (verticalLayout) {
+            // 竖排的「行框」是列框，条数不等于行数，沿用原口径。
+            allLineBoxes
+                .map { lb ->
+                    floatArrayOf(
+                        (lb[0] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
+                        (lb[1] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f),
+                        (lb[2] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
+                        (lb[3] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f)
+                    )
+                }
+                .takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
 
         val rect = if (region.regionType == BubbleRegionType.BUBBLE) {
             region
@@ -328,8 +362,7 @@ class BubbleFirstRegionPlanner {
             // 原文行数：**视觉行数**（同一行被检测器切成多块时只算一行 —— 用块数会把
             // 原字高估小，译文跟着变小；2026-09-28 用户反馈「字号感觉小了」）。
             // 竖排按 1 行处理，竖排字高跟框宽走。
-            sourceLineCount = if (verticalLayout) 1
-            else com.manga.translator.translate.TextLayoutMetrics.countVisualLines(blocks),
+            sourceLineCount = visualLineCount,
             // 文字四边形 + 倾角（2026-09-29）：像素 → 百分比在此完成，渲染层只吃百分比。
             // 多框合并出的块一定是轴对齐的，[TextQuadGeometry] 只在单框时透传。
             polygon = quad.first,
@@ -758,15 +791,29 @@ class BubbleFirstRegionPlanner {
     ): Boolean {
         if (crossesSeamBoundary(a, b)) return false
         if (isGutterSeparated(a, b, separatedByWhitespace)) return false
-        if (!decideMerge(a, b, sameKnownRegion = true)) return false
+        // 标点尾巴碎片（2026-11-22 第三轮）：`……?` 常挂在段落末尾**一角**（右下/下方），
+        // 「横向分离 ≤ 区域宽 16%」与「行距 ≤ 1.1×行高」两道区域闸都会把它拒在
+        // [OcrBlockMergeRules] 的碎片例外之前。碎片对改走专用通道：行方向贴着
+        // （间隙 ≤ 1.5×**正文**行高）就交给统一判决；其余对仍走原闸。
+        // 间距分母取 max(两块行高) = 正文行高（2026-11-23）：碎片的框只有点号和问号，
+        // 行高只有正文五六成，用平均值会把上限压到 0.6×正文行高，正常挂在段末下方一行
+        // 处的尾巴反而被拒 —— 尾巴自己成泡、原文留在译文下面（用户截图现场）。
+        val punctPair = OcrBlockMergeRules.isPunctuationFragmentText(a.text) !=
+            OcrBlockMergeRules.isPunctuationFragmentText(b.text)
         val regionWidth = (region.right - region.left).coerceAtLeast(1f)
         val horizontalSeparation = max(0f, max(a.left, b.left) - min(a.right, b.right))
         val verticalSeparation = max(0f, max(a.top, b.top) - min(a.bottom, b.bottom))
-        if (horizontalSeparation > regionWidth * 0.16f) return false
+        val avgLineHeight = TextLineGeometry.averageLineHeight(a, b)
+        if (punctPair) {
+            val ownerLineHeight = TextLineGeometry.maxLineHeight(a, b)
+            if (verticalSeparation > ownerLineHeight * PUNCT_TAIL_GAP_MAX_RATIO) return false
+            return decideMerge(a, b, sameKnownRegion = true)
+        }
+        if (!decideMerge(a, b, sameKnownRegion = true)) return false
         // 行距超过 1.1 倍**字高**视为不同段（此前按 `max(块高) × 1.2` 判定：
         // 多行段落块的块高会把上限放大数倍，同一气泡里的两段就会被并成一段）。
         // 行距阈值与 `OcrBlockMergeRules.LINE_GAP_MAX_RATIO` 同口径。
-        val avgLineHeight = TextLineGeometry.averageLineHeight(a, b)
+        if (horizontalSeparation > regionWidth * 0.16f) return false
         if (verticalSeparation > avgLineHeight * OcrBlockMergeRules.LINE_GAP_MAX_RATIO &&
             !(isVerticalTextBlock(a) || isVerticalTextBlock(b))
         ) {
@@ -997,6 +1044,14 @@ class BubbleFirstRegionPlanner {
          * 而间隙动辄十几倍行高的「显然不同气泡」不进日志，避免每页刷噪声。
          */
         private const val NEAR_MISS_GAP_FACTOR = 2.0f
+
+        /**
+         * 标点尾巴碎片（`……?`）在**区域内**的行方向间距上限（相对平均行高，
+         * 2026-11-22 第三轮）：尾巴框矮（只有点+问号），把行高分母拉小，用段落
+         * 上限 `LINE_GAP_MAX_RATIO`（1.1）会拒掉贴着正文右下角的正常尾巴；
+         * 取 1.5 —— 仍是「贴着末尾」的量级，隔了一整行的下一段（≥ 2×行高）进不来。
+         */
+        private const val PUNCT_TAIL_GAP_MAX_RATIO = 1.5f
 
         /**
          * 把「接近但被拒」的合并出对压成**一行**诊断（最多 [MAX_REPORTED] 条）。

@@ -75,6 +75,37 @@ class BrowserSceneBuilderTest {
         assertEquals(0f, box[1], 0.01f)
     }
 
+    /**
+     * 跨缝气泡的**下半截**（落在拼接图底条里）原图 y 天然 >100% —— 必须原样返回。
+     *
+     * 2026-11-23 真机（방울토마토 接缝泡）：本图 1280 高、顶条 256、字形框 1579~1938。
+     * 上界钳在 100 时盖板整体上移 3.4% 图高（43px），末行 `아마존이 있는 거야.`
+     * 只被盖到上沿 → 译文最后一行下面露出半截原文（用户截图：「像被一条水平线切掉」）。
+     */
+    @Test
+    fun `bubble below image bottom keeps y beyond 100 with overflow flag`() {
+        val box = BrowserSceneBuilder.stitchedRectPxToSource(
+            leftPx = 514f, topPx = 1579f, widthPx = 511f, heightPx = 359f,
+            stitchedWidthPx = 1280, stitchedHeightPx = 2123, topStripHeightPx = 256,
+            sourceWidthPx = 1280, sourceHeightPx = 1280,
+            allowOverflowY = true
+        )
+        assertEquals(103.36f, box[1], 0.05f)
+        assertEquals(28.05f, box[3], 0.05f)
+    }
+
+    /** 同一个框不带越界开关 → 仍钳在 100%（普通气泡的行为不能变）。 */
+    @Test
+    fun `bubble below image bottom clamps to 100 without overflow flag`() {
+        val box = BrowserSceneBuilder.stitchedRectPxToSource(
+            leftPx = 514f, topPx = 1579f, widthPx = 511f, heightPx = 359f,
+            stitchedWidthPx = 1280, stitchedHeightPx = 2123, topStripHeightPx = 256,
+            sourceWidthPx = 1280, sourceHeightPx = 1280,
+            allowOverflowY = false
+        )
+        assertEquals(100f, box[1], 0.01f)
+    }
+
     // ------------------------------------------------------------------
     // 颜色
     // ------------------------------------------------------------------

@@ -48,6 +48,9 @@ object BalancedLineBreaker {
     /** 行首不能出现的收尾标点（会挂在前一行末尾）。 */
     private val CLOSING_PUNCT = Regex("[。，、！？；：）］｝」』〉》’”…‥・,!?;:)\\]}\u0027\u0022]")
 
+    /** 省略号字符（2026-11-22）：连续省略号是**不可拆**的整体，断在两个 … 之间 = 省略号占两行。 */
+    private val ELLIPSIS_CHAR = Regex("[‥…⋯]")
+
     /** 行尾不能出现的开引/开括号（会挂到下一行开头）。 */
     private val OPENING_PUNCT = Regex("[（［｛「『〈《“‘〔【(\\[{]")
 
@@ -98,10 +101,13 @@ object BalancedLineBreaker {
          */
         lineWidthRatios: FloatArray? = null
     ): List<String>? {
-        val raw = text.replace(Regex("\\s+"), " ").trim()
+        // 2026-11-22：先折叠连续空白，再清掉 CJK 邻接的行拼接空格（「定不久后 海上」
+        // 「什 么事。」）—— 这些空格不是词界，留在单元里会被 DP 当成行中空格画出来。
+        // 拉丁/谚文词间空格由 CjkJoinerWhitespace 口径保留。
+        val raw = CjkJoinerWhitespace.strip(text.replace(Regex("\\s+"), " ")).trim()
         val lines = lineCount.coerceIn(1, MAX_LINES)
         if (raw.isEmpty() || lines <= 1 || raw.indexOf('\n') >= 0 || maxWidthPx <= 0f) return null
-        var units = tokenize(raw)
+        var units: List<Unit> = mergeEllipsisRuns(tokenize(raw))
         if (units.size <= lines) return null
         units = splitOverwideUnits(units, maxWidthPx, measure)
         val widths = units.map { (measure(unitText(it))).coerceAtLeast(0f) }
@@ -133,6 +139,35 @@ object BalancedLineBreaker {
         if (total <= 0f || ratioSum <= 0f) return false
         val minTarget = (total / widths.size) * MIN_TARGET_UNITS
         return ratios.all { ratio -> total * ratio / ratioSum >= minTarget }
+    }
+
+    /**
+     * 合并分词结果里的「连续省略号」为一个单元（2026-11-22，纯函数）：
+     * ICU/退化分词都可能把 … 逐个切开；DP 与贪心都在**单元之间**选断点，
+     * 不合并就会出现「哇…｜…这」这种把省略号劈成两行的断点
+     * （用户反馈「省略号太长了，占据了两行」）。与 JS 渲染层 `mergeEllipsisRuns` 同权重。
+     */
+    internal fun mergeEllipsisRuns(units: List<Unit>): List<Unit> {
+        if (units.size < 2) return units
+        val result = ArrayList<Unit>(units.size)
+        units.forEach { unit ->
+            val last = result.lastOrNull()
+            if (last != null &&
+                ELLIPSIS_CHAR.containsMatchIn(last.text) &&
+                ELLIPSIS_CHAR.containsMatchIn(unit.text) &&
+                last.sepAfter.isEmpty() &&
+                unit.sepAfter.isEmpty()
+            ) {
+                result[result.size - 1] = Unit(
+                    text = last.text + unit.text,
+                    sepAfter = unit.sepAfter,
+                    wordLike = last.wordLike && unit.wordLike
+                )
+            } else {
+                result += unit
+            }
+        }
+        return result
     }
 
     /**
@@ -221,7 +256,7 @@ object BalancedLineBreaker {
         text.split('\n').forEach { segment ->
             val trimmed = segment.trim()
             if (trimmed.isEmpty()) return@forEach
-            val units = tokenize(trimmed)
+            val units = mergeEllipsisRuns(tokenize(trimmed))
             if (units.isEmpty()) return@forEach
             val widths = units.map { measure(unitText(it)).coerceAtLeast(0f) }
             var lines = 1

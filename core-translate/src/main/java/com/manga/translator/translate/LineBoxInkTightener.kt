@@ -87,6 +87,8 @@ object LineBoxInkTightener {
      *
      * @param textLuma 文字取色亮度（`colorLuma` 口径，0-255）
      * @param bgLuma 背景取色亮度
+     * @param edgeGateRatio 边缘列/行闸门比例（默认 [PROFILE_GATE_RATIO]）。
+     *   传 0 表示「只问有没有字核，不问密不密」—— 给**遮罩补齐**用（见 [tightenDetailed]）。
      * @return `intArrayOf(左, 上, 右, 下)`（区域坐标系，含少量外扩、夹在区域内）；
      *   判据不可靠（对比度不足/字核太少/收紧过狠）时返回 null，调用方保留原框。
      */
@@ -95,16 +97,32 @@ object LineBoxInkTightener {
         width: Int,
         height: Int,
         textLuma: Int,
-        bgLuma: Int
-    ): IntArray? = tightenDetailed(luma, width, height, textLuma, bgLuma).bounds
+        bgLuma: Int,
+        edgeGateRatio: Float = PROFILE_GATE_RATIO
+    ): IntArray? = tightenDetailed(luma, width, height, textLuma, bgLuma, edgeGateRatio).bounds
 
-    /** 与 [tighten] 同口径，额外带回失败原因（诊断用）。 */
+    /**
+     * 与 [tighten] 同口径，额外带回失败原因（诊断用）。
+     *
+     * ## edgeGateRatio = 0 是什么场景（2026-11-23）
+     *
+     * 默认 15% 的闸门是给「字号/排版收紧」用的：把辉光、暗纹这种**稀疏散布**的像素挡在外面。
+     * 但它同时会系统性地裁掉**行尾标点** —— 一个 `..` 的点直径约 11px，逐列投影只有 3~4 个
+     * 像素，而这一行的峰值列（竖笔画）有 40+，3/40 = 7.5% < 15% → 点被当成噪声裁掉。
+     * 于是行框停在倒数第二个点，遮罩/盖板跟着短 40px，原文的点露在译文旁边
+     * （真机 `알았습니다...`，用户：「红色标记包含省略号，但最后没有包含进去」）。
+     *
+     * 遮罩补齐要的恰恰是「这里有墨吗」而不是「这里墨够密吗」，所以那一档传 0：
+     * 闸门退化成「至少 2 个像素」，点能过；辉光仍然过不了 —— 它挡在**字核阈值**外面
+     * （[CORE_BIAS] 偏向字色），跟投影密度无关。两个机制各管一件事。
+     */
     fun tightenDetailed(
         luma: IntArray,
         width: Int,
         height: Int,
         textLuma: Int,
-        bgLuma: Int
+        bgLuma: Int,
+        edgeGateRatio: Float = PROFILE_GATE_RATIO
     ): Outcome {
         val size = width * height
         if (width < 4 || height < 4 || luma.size < size) {
@@ -133,8 +151,9 @@ object LineBoxInkTightener {
             return Outcome(null, Reason.NO_CORE)
         }
 
-        val colGate = maxOf(2, (peakCol * PROFILE_GATE_RATIO).toInt())
-        val rowGate = maxOf(2, (peakRow * PROFILE_GATE_RATIO).toInt())
+        val gate = edgeGateRatio.coerceAtLeast(0f)
+        val colGate = maxOf(2, (peakCol * gate).toInt())
+        val rowGate = maxOf(2, (peakRow * gate).toInt())
         var x0 = 0
         while (x0 < width && colInk[x0] < colGate) x0++
         var x1 = width - 1

@@ -70,7 +70,7 @@ class TranslationHistoryFormattingTest {
     }
 
     @Test
-    fun originLinesIncludePageHashAndHitCount() {
+    fun originLinesIncludePageHash() {
         val entry = SentenceTranslation(
             sourceLanguage = "ko",
             targetLanguage = "zh-cn",
@@ -84,7 +84,7 @@ class TranslationHistoryFormattingTest {
         )
         val line = sentenceOriginLines(entry).single()
         assertTrue(line.contains("漫画/图片 · lezhin.com"))
-        assertTrue(line.contains("本页命中 3 次"))
+        assertFalse(line.contains("本页命中"))
         assertTrue(line.contains("页 page-a"))
     }
 

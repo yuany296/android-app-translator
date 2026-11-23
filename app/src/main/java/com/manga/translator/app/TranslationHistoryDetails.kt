@@ -147,7 +147,6 @@ internal fun TranslationPageDetailDialog(
     pageHash: String,
     pageInfo: TranslationPageInfo?,
     sentenceCount: Int,
-    hitCount: Int,
     firstSeenAtMs: Long,
     lastSeenAtMs: Long,
     hasSnapshot: Boolean,
@@ -230,14 +229,7 @@ internal fun TranslationPageDetailDialog(
                     DetailRow("翻译引擎", historyTranslateDetail(pageInfo))
                     DetailRow("首次记录", formatHistoryTime(pageInfo?.createdAtMs ?: firstSeenAtMs))
                     DetailRow("最近翻译", formatHistoryTime(pageInfo?.lastTranslatedAtMs ?: lastSeenAtMs))
-                    DetailRow("翻译次数", pageInfo?.translateCount?.let { "$it 次" } ?: "未记录")
-                    DetailRow(
-                        "本页句子",
-                        buildString {
-                            append("$sentenceCount 句")
-                            if (hitCount > 0) append(" · 来源命中 $hitCount 次")
-                        }
-                    )
+                    DetailRow("本页句子", "$sentenceCount 句")
                     if (pageInfo != null) {
                         DetailRow(
                             "本次统计",
@@ -269,8 +261,8 @@ internal fun TranslationPageDetailDialog(
                         )
                     }
                     Text(
-                        text = "说明：本页句子包含首次翻译和命中缓存两种；「来源命中」是这句原文" +
-                            "在本页命中缓存的次数。OCR 引擎记录的是配置值，实际识别可能因" +
+                        text = "说明：本页句子包含首次翻译和命中缓存两种。" +
+                            "OCR 引擎记录的是配置值，实际识别可能因" +
                             "Paddle 失败回退或多模态重读而变化。",
                         fontSize = 11.sp,
                         color = MtColors.TextTertiary
@@ -308,7 +300,6 @@ internal fun sentenceOriginLines(entry: SentenceTranslation): List<String> {
         } else {
             "时间未知"
         }
-        val hit = if (origin.hitCount > 0) " · 本页命中 ${origin.hitCount} 次" else ""
         val match = when (origin.lastMatchKind.trim().uppercase()) {
             "EXACT" -> " · 最近精确命中"
             "COMPACT" -> " · 最近近似命中"
@@ -317,6 +308,6 @@ internal fun sentenceOriginLines(entry: SentenceTranslation): List<String> {
             else -> ""
         }
         val hash = origin.pageHash.take(12).ifBlank { "无页标识" }
-        "$source · $time$hit$match · 页 $hash"
+        "$source · $time$match · 页 $hash"
     }
 }

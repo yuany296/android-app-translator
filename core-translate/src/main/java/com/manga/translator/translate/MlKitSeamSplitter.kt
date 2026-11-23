@@ -58,7 +58,9 @@ internal object MlKitSeamSplitter {
                 right = boxes.maxOf { it[2] },
                 bottom = boxes.maxOf { it[3] },
                 lineCount = boxes.size,
-                lineBoxes = boxes
+                lineBoxes = boxes,
+                // 拆出来的子块只覆盖部分行，源块四边形不再成立（2026-11-21）。
+                polygon = null
             )
         }
     }

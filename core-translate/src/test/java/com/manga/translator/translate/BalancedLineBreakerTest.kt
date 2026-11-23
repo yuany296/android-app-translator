@@ -125,6 +125,19 @@ class BalancedLineBreakerTest {
         )
     }
 
+    /**
+     * 2026-11-22：CJK 邻接的行拼接空格不是词界，断行入口先清掉
+     * （真机截图「定不久后 海上」「什 么事。」—— 空格被 sepAfter 原样画进行中）。
+     */
+    @Test
+    fun breakLines_stripsCjkJoinerSpacesBeforeTokenizing() {
+        val rows = requireNotNull(
+            BalancedLineBreaker.breakLines("一二 三|四五 六|七八 九", 2, 500f, measure, tokenize = { tokenize(it) })
+        )
+        assertEquals("一二三四五六七八九", rows.joinToString(""))
+        assertTrue("行中不该残留空格：$rows", rows.none { it.contains(' ') })
+    }
+
     @Test
     fun breakLines_rejectsWhenThereAreFewerUnitsThanLines() {
         assertNull(
@@ -218,5 +231,47 @@ class BalancedLineBreakerTest {
         requireNotNull(result)
         assertEquals(2, result.size)
         assertTrue("末行应明显更短：$result", result[1].length <= 3)
+    }
+
+    // ------------------------------------------------------------------
+    // 省略号不可拆（2026-11-22 用户反馈「省略号太长了，占据了两行」）：
+    // 译文「哇……这」在窄框里断成「哇… / …这」，连续省略号被劈到两行。
+    // 分词层的连续省略号必须合并成一个单元（与 JS `mergeEllipsisRuns` 同权重）。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun mergeEllipsisRuns_joinsConsecutiveEllipsisChars() {
+        val units = listOf("哇", "…", "…", "这").map { BalancedLineBreaker.Unit(it) }
+        val merged = BalancedLineBreaker.mergeEllipsisRuns(units)
+        assertEquals(listOf("哇", "……", "这"), merged.map { it.text })
+    }
+
+    @Test
+    fun mergeEllipsisRuns_keepsNonAdjacentEllipsisApart() {
+        val units = listOf("…", "哇", "…").map { BalancedLineBreaker.Unit(it) }
+        val merged = BalancedLineBreaker.mergeEllipsisRuns(units)
+        assertEquals(3, merged.size)
+    }
+
+    @Test
+    fun breakLines_neverSplitsEllipsisRunAcrossLines() {
+        // 真机现场：内容框只装得下「哇… / …这」时，断点禁止落在两个 … 之间 ——
+        // 应该选「哇…… / 这」（哪怕行宽失衡）也不把省略号劈开。
+        val chars = "哇……这".map { BalancedLineBreaker.Unit(it.toString()) }
+        val result = BalancedLineBreaker.breakLines(
+            "哇……这",
+            lineCount = 2,
+            maxWidthPx = 1000f,
+            measure = measure,
+            tokenize = { chars }
+        )
+        requireNotNull(result)
+        assertEquals(2, result.size)
+        val joined = result.joinToString("")
+        assertEquals("哇……这", joined)
+        assertFalse(
+            "省略号不许跨行：$result",
+            result.zipWithNext().any { (line, next) -> line.endsWith("…") && next.startsWith("…") }
+        )
     }
 }

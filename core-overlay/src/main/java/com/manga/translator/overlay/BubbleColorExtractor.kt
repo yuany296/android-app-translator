@@ -270,7 +270,58 @@ class BubbleColorExtractor {
 
             ?: return fallbackColors()
 
-        val bgColor = sampled.color
+        // 内部底色复核（2026-11-22）：环采样假设「环 = 文字背后的底色」。OCR 内容框
+        // 比真实文字/气泡大一圈时该假设失效 —— 环整圈落在气泡外的画面上，底色被采成
+        // 画面暗色（真机：红字 + 白→粉渐变泡 → 黑盖板 + 粉白字）。底色必须真实
+        // **出现在文字背后**才算数，见 [sampleInteriorBackground]。
+
+        val interior = sampleInteriorBackground(source, left, top, right, bottom, sampled.color, inkDebugLog)
+
+        val bgColor: Int
+
+        val bgCoverage: Float
+
+        if (interior != null) {
+
+            inkDebugLog?.invoke(
+
+                "interior ring_share=%.2f mode=#%06X mode_cov=%.2f n=%d".format(
+
+                    interior.ringShare,
+
+                    interior.modeColor and 0xFFFFFF,
+
+                    interior.modeCoverage,
+
+                    interior.samples
+
+                )
+
+            )
+
+        }
+
+        val useInterior = interior != null &&
+
+            interior.ringShare < INTERIOR_RING_SHARE_MIN &&
+
+            interior.modeCoverage >= INTERIOR_MIN_MODE_COVERAGE &&
+
+            rgbDistance(interior.modeColor, sampled.color) >= INTERIOR_SWITCH_MIN_DISTANCE
+
+        if (useInterior && interior != null) {
+
+            bgColor = interior.modeColor
+
+            bgCoverage = interior.modeCoverage
+
+        } else {
+
+            bgColor = sampled.color
+
+            bgCoverage = sampled.coverage
+
+        }
 
         val inkColor = sampleInkColor(source, left, top, right, bottom, bgColor, inkDebugLog)
 
@@ -302,7 +353,10 @@ class BubbleColorExtractor {
 
             originalHadOutline = originalHadOutline(inkColor, textColor),
 
-            bgCoverage = sampled.coverage,
+            // 内部复核胜出时，一致率跟着换成「内部众数色的一致率」——
+            // flatBackground 的语义是「这块底是不是一条平底色」，底色换了量测源也要换。
+
+            bgCoverage = bgCoverage,
 
             inkSamples = inkColor.inkPixels,
 
@@ -812,6 +866,181 @@ class BubbleColorExtractor {
 
     }
 
+    /** 内容框内部底色复核结果（2026-11-22，见 [sampleInteriorBackground]）。 */
+
+    internal data class InteriorSampling(
+
+        /** 内部众数色 = 文字之间露出的真实底色候选。 */
+
+        val modeColor: Int,
+
+        /** 内部一致率：贴着 [modeColor]（≤24）的内部像素占比。 */
+
+        val modeCoverage: Float,
+
+        /** 内部像素里贴着「环底色」的占比 —— 环底色是否真实出现在文字背后。 */
+
+        val ringShare: Float,
+
+        /** 参与统计的内部采样像素数。 */
+
+        val samples: Int
+
+    )
+
+    /**
+     * 内容框内部底色复核（2026-11-22 真机案例驱动）：
+     *
+     * 环采样的隐含假设是「内容框外的紧邻一圈 = 文字背后的底色」。OCR 内容框比真实
+     * 文字/气泡大一圈（ML Kit 行框噪声、断行合并外扩）时，环整圈落在气泡**外**的
+     * 画面上 —— 红字白粉渐变泡悬在暗色场景里，底色被采成 #020203，随后墨色采样把
+     * 气泡的粉底当成「墨迹」，最终渲染成「黑盖板 + 粉白字」，完全不可读。
+     *
+     * 这条复核只量一个事实：**环底色是否真的出现在文字背后**。
+     * - 对内容框内部采样（与墨色同款步长，样本数同上限）；
+     * - ringShare = 内部像素贴着环底色（≤[BubbleBackgroundPolicy.RING_UNIFORM_DISTANCE]）的占比
+     *   —— 真底色必然大量出现在字行之间，环底色是画面色时该占比趋近 0；
+     * - modeColor/modeCoverage = 内部 4bit 众数桶（与 [backgroundFromSamples] 同口径）
+     *   及其一致率 —— 环不可信时用它替代：文字之间露出的颜色就是盖板该用的颜色。
+     *
+     * 纯像素读取；调用方按 [INTERIOR_RING_SHARE_MIN] / [INTERIOR_MIN_MODE_COVERAGE] /
+     * [INTERIOR_SWITCH_MIN_DISTANCE] 三道闸决定是否换底色，全部通过才换。
+     */
+
+    internal fun sampleInteriorBackground(
+
+        source: PixelSource,
+
+        left: Int,
+
+        top: Int,
+
+        right: Int,
+
+        bottom: Int,
+
+        ringColor: Int,
+
+        debugLog: ((String) -> Unit)? = null
+
+    ): InteriorSampling? {
+
+        val step = inkSampleStep(right - left, bottom - top)
+
+        val rs = IntArray(MAX_INK_SAMPLES)
+
+        val gs = IntArray(MAX_INK_SAMPLES)
+
+        val bs = IntArray(MAX_INK_SAMPLES)
+
+        var count = 0
+
+        var y = top
+
+        while (y < bottom) {
+
+            var x = left
+
+            while (x < right) {
+
+                val pixel = source.pixel(x, y)
+
+                if (pixel ushr 24 >= ALPHA_THRESHOLD && count < rs.size) {
+
+                    rs[count] = (pixel shr 16) and 0xFF
+
+                    gs[count] = (pixel shr 8) and 0xFF
+
+                    bs[count] = pixel and 0xFF
+
+                    count++
+
+                }
+
+                x += step
+
+            }
+
+            y += step
+
+        }
+
+        if (count < MIN_BG_SAMPLES) return null
+
+        val bucketCounts = IntArray(BG_BUCKET_COUNT)
+
+        val bucketR = IntArray(BG_BUCKET_COUNT)
+
+        val bucketG = IntArray(BG_BUCKET_COUNT)
+
+        val bucketB = IntArray(BG_BUCKET_COUNT)
+
+        var ringMatched = 0
+
+        for (index in 0 until count) {
+
+            val r = rs[index]
+
+            val g = gs[index]
+
+            val b = bs[index]
+
+            val bucket = (r shr 4) shl 8 or ((g shr 4) shl 4) or (b shr 4)
+
+            bucketCounts[bucket]++
+
+            bucketR[bucket] += r
+
+            bucketG[bucket] += g
+
+            bucketB[bucket] += b
+
+            val pixel = packRgb(r, g, b)
+
+            if (BubbleBackgroundPolicy.rgbDistance(pixel, ringColor) <= BubbleBackgroundPolicy.RING_UNIFORM_DISTANCE) {
+
+                ringMatched++
+
+            }
+
+        }
+
+        var best = 0
+
+        for (bucket in 1 until BG_BUCKET_COUNT) {
+
+            if (bucketCounts[bucket] > bucketCounts[best]) best = bucket
+
+        }
+
+        val bestCount = bucketCounts[best]
+
+        if (bestCount == 0) return null
+
+        val modeColor = packRgb(bucketR[best] / bestCount, bucketG[best] / bestCount, bucketB[best] / bestCount)
+
+        val ring = IntArray(count)
+
+        for (index in 0 until count) {
+
+            ring[index] = packRgb(rs[index], gs[index], bs[index])
+
+        }
+
+        return InteriorSampling(
+
+            modeColor = modeColor,
+
+            modeCoverage = BubbleBackgroundPolicy.ringCoverage(ring, count, modeColor),
+
+            ringShare = ringMatched.toFloat() / count.toFloat(),
+
+            samples = count
+
+        )
+
+    }
+
     /**
 
      * 「离背景足够远」的像素（= 笔画 + 描边）统计。
@@ -1040,38 +1269,39 @@ class BubbleColorExtractor {
 
         // 浅薄荷绿（调参日志 winner=#529E2A、上屏 #A6E2AA 的怪象即此）。
 
-        val resolvedInk = coreInk
+        val candidates = ranked.map { bucketColor(it) to buckets[it] }
 
+        val familyFallback = pickCoreInkByHueFamily(
+            candidates = candidates,
+            bgColor = bgColor,
+            dominantColor = bucketColor(dominant),
+            debugLog = inkDebugLog
+        )
+
+        val resolvedInk = if (coreInk == null) {
             // 色相族回退（2026-11-20）：字身填充在压缩/渐变截图里会摊成几十个小桶，
             // 每个都过不了单桶门槛（红橙字灰斑底：红族 1712 票，最大单桶仅 14 票）。
             // 族内票数求和后重新竞争，见 [pickCoreInkByHueFamily]。
-            ?: pickCoreInkByHueFamily(
-                candidates = ranked.map { bucketColor(it) to buckets[it] },
-                bgColor = bgColor,
-                dominantColor = bucketColor(dominant),
-                debugLog = inkDebugLog
-            )
-
-            ?: resolveWhiteOutlineSuspicion(ranked, dominant, buckets, bgColor)?.let { bucketColor(it) }
-
-            ?: resolveColouredInkSuspicion(ranked, dominant, buckets, bgColor)?.let { bucketColor(it) }
-
-            ?: bucketColor(dominant)
-        // 仅 harness（2026-11-20）：单桶胜出时也把族回退跑一遍打日志 —— 看「胜出的
-        // 单桶」所在族的总票数，用来区分「真填充的强族」与「光晕/花纹的弱族」。
-        // 生产路径 inkDebugLog == null，零成本。
-        if (inkDebugLog != null && coreInk != null) {
-            pickCoreInkByHueFamily(
-                candidates = ranked.map { bucketColor(it) to buckets[it] },
-                bgColor = bgColor,
-                dominantColor = bucketColor(dominant),
+            familyFallback
+                ?: resolveWhiteOutlineSuspicion(ranked, dominant, buckets, bgColor)?.let { bucketColor(it) }
+                ?: resolveColouredInkSuspicion(ranked, dominant, buckets, bgColor)?.let { bucketColor(it) }
+                ?: bucketColor(dominant)
+        } else {
+            // 色相族争议守卫（2026-11-22，见 [resolveCoreInkFamilyDispute]）：单桶胜者
+            // 所在族只是画面杂色的小族、而另一族票数远超它时，采纳族回退的代表色。
+            resolveCoreInkFamilyDispute(
+                singleWinner = coreInk,
+                familyWinner = familyFallback,
+                candidates = candidates,
                 debugLog = inkDebugLog
             )
         }
+
         inkDebugLog?.invoke(
-                "resolved=#%06X core=%s dominant=#%06X".format(
+                "resolved=#%06X core=%s family=%s dominant=#%06X".format(
                     resolvedInk and 0xFFFFFF,
                     coreInk?.let { "%06X".format(it and 0xFFFFFF) } ?: "null",
+                    familyFallback?.let { "%06X".format(it and 0xFFFFFF) } ?: "null",
                     bucketColor(dominant) and 0xFFFFFF
                 )
             )
@@ -1354,6 +1584,92 @@ debugLog: ((String) -> Unit)? = null,
         }
 
         return best
+
+    }
+
+    /**
+     * 色相族争议守卫（2026-11-22，纯函数）：单桶路线已有胜者、但它的色相族只是
+     * **画面杂色的小族**，而另一族票数远超它时，采纳族回退的代表色。
+     *
+     * 现场驱动（红字 + 白粉渐变泡，内容框松出泡外）：环底色被内部复核换成泡内
+     * 粉白后，墨迹里除红字身外还混着泡外暗景 —— 蓝灰杂物桶 #668AAE 以 21 票
+     * 通过单桶门槛成为 coreInk（它的 30° 族边界恰好把蓝色系拆成 fam6/fam7 两半），
+     * 而红字身族有 1242 票。守卫把胜者 ±1 相邻族的票数并起来对比「其他最强族」：
+     * 对方 ≥ 总墨量 [CORE_INK_FAMILY_DISPUTE_TOTAL_RATIO] 且 ≥ 胜者族票数的
+     * [CORE_INK_FAMILY_DISPUTE_VOTE_RATIO] 倍 → 胜者是杂色，改用族回退代表色
+     * （该路线自带全部否决闸）。既有案例里两条路线同色或族回退被否决，不受影响。
+     */
+
+    internal fun resolveCoreInkFamilyDispute(
+
+        singleWinner: Int,
+
+        familyWinner: Int?,
+
+        candidates: List<Pair<Int, Int>>,
+
+        debugLog: ((String) -> Unit)? = null
+
+    ): Int {
+
+        if (familyWinner == null) return singleWinner
+
+        if (rgbDistance(singleWinner, familyWinner) < CORE_INK_FAMILY_DISPUTE_MIN_DISTANCE) return singleWinner
+
+        val total = candidates.sumOf { it.second }
+
+        if (total <= 0) return singleWinner
+
+        val winnerHue = hueDegrees(singleWinner)
+
+        if (winnerHue < 0f) return singleWinner
+
+        val winnerFamily = (winnerHue / HUE_FAMILY_WIDTH_DEG).toInt()
+
+        val votes = hueFamilyVotes(candidates)
+
+        var winnerVotes = 0
+
+        var otherMax = 0
+
+        var otherFamily = -1
+
+        votes.forEach { (family, count) ->
+
+            val offset = Math.abs(family - winnerFamily)
+
+            val circular = minOf(offset, HUE_FAMILY_COUNT - offset)
+
+            if (circular <= 1) {
+
+                winnerVotes += count
+
+            } else if (count > otherMax) {
+
+                otherMax = count
+
+                otherFamily = family
+
+            }
+
+        }
+
+        val contested = otherMax >= total * CORE_INK_FAMILY_DISPUTE_TOTAL_RATIO &&
+            otherMax >= winnerVotes * CORE_INK_FAMILY_DISPUTE_VOTE_RATIO
+
+        debugLog?.invoke(
+
+            "dispute single_fam=%d votes=%d other_fam=%d votes=%d total=%d -> %s".format(
+
+                winnerFamily, winnerVotes, otherFamily, otherMax, total,
+
+                if (contested) "family" else "single"
+
+            )
+
+        )
+
+        return if (contested) familyWinner else singleWinner
 
     }
 
@@ -1970,6 +2286,28 @@ debugLog: ((String) -> Unit)? = null,
 
         const val BG_BUCKET_COUNT = 16 * 16 * 16
 
+        // 内部底色复核（2026-11-22，见 [sampleInteriorBackground]）三道闸：
+
+        /**
+         * 环底色「出现在文字背后」的占比下限：高于它 = 环可信（既有全部案例都远超，
+         * 真底色在字行间随处可见）；低于它 = 环采到的是气泡外的画面色，考虑换内部众数色。
+         */
+        const val INTERIOR_RING_SHARE_MIN = 0.30f
+
+        /**
+         * 内部众数色的一致率下限：内部本身要是一条**成规模的平底色**才够格当底色。
+         * 全部 17 档真机标定：该换的两档粉泡内部众数 0.47/0.33；必须挡住的
+         * 「白字占满内部」假底色只有 0.13~0.20（white-on-darkred / purple-glow /
+         * magenta-neon），0.30 落在判别空档里。
+         */
+        const val INTERIOR_MIN_MODE_COVERAGE = 0.30f
+
+        /**
+         * 内部众数色与环底色的最小距离：两者几乎相同时换与不换无意义（也说明环没采错）；
+         * 只在环色与内部色**严重背离**（黑画面 vs 白气泡）时才动底色。
+         */
+        const val INTERIOR_SWITCH_MIN_DISTANCE = 60f
+
         const val MAX_INK_SAMPLES = 8192
 
         const val MIN_INK_SAMPLES = 8
@@ -2098,6 +2436,24 @@ debugLog: ((String) -> Unit)? = null,
 
         /** 族色相与背景色相夹角不超过它 → 视为背景明暗梯度，不作字身色。 */
         const val HUE_FAMILY_BG_MAX_DELTA_DEG = 25f
+
+        /** 色相族总数 = 360 / [HUE_FAMILY_WIDTH_DEG]（争议守卫的环形相邻判断用）。 */
+        const val HUE_FAMILY_COUNT = 12
+
+        /**
+         * 争议守卫：胜者族与挑战族票数比（挑战族 ≥ 胜者族的 3 倍才算「远超」）。
+         */
+        const val CORE_INK_FAMILY_DISPUTE_VOTE_RATIO = 3
+
+        /**
+         * 争议守卫：挑战族占总墨量的比例下限（20%）—— 太小的挑战族不足为凭。
+         */
+        const val CORE_INK_FAMILY_DISPUTE_TOTAL_RATIO = 0.2f
+
+        /**
+         * 争议守卫：单桶胜者与族代表色的最小距离 —— 两者本是同一颜色时不触发。
+         */
+        const val CORE_INK_FAMILY_DISPUTE_MIN_DISTANCE = 60f
 
         /**
 

@@ -8,6 +8,7 @@ import com.manga.translator.store.TranslationHistoryEntry
 import com.manga.translator.store.TranslationOriginContext
 import com.manga.translator.store.TranslationPageRunStats
 import com.manga.translator.translate.Bubble
+import com.manga.translator.translate.CjkJoinerWhitespace
 import com.manga.translator.translate.CrossBubbleContinuation
 import com.manga.translator.translate.GlossaryFingerprint
 import com.manga.translator.translate.NonTranslatableText
@@ -104,17 +105,17 @@ class PageTranslationResolver(
                 )
                 when (lookup.matchKind) {
                     com.manga.translator.store.SentenceCacheMatchKind.EXACT -> {
-                        map[original] = collapseStaleCachedBreaks(lookup.translatedText!!, bubble.originalText)
+                        map[original] = foldCachedTranslation(lookup.translatedText!!, bubble)
                         exactHits += 1
                     }
 
                     com.manga.translator.store.SentenceCacheMatchKind.COMPACT -> {
-                        map[original] = collapseStaleCachedBreaks(lookup.translatedText!!, bubble.originalText)
+                        map[original] = foldCachedTranslation(lookup.translatedText!!, bubble)
                         compactHits += 1
                     }
 
                     com.manga.translator.store.SentenceCacheMatchKind.FUZZY -> {
-                        map[original] = collapseStaleCachedBreaks(lookup.translatedText!!, bubble.originalText)
+                        map[original] = foldCachedTranslation(lookup.translatedText!!, bubble)
                         fuzzyHits += 1
                     }
 
@@ -221,6 +222,43 @@ class PageTranslationResolver(
             }
         }
 
+        // 展示用「翻译历史」（2026-11-23 修：原先只有真调 AI 的那一次才写）。
+        //
+        // 现场（用户「我发现截页的处理没有历史记录哎」，实测 8 条截图页记录里 7 条有历史）：
+        // 同一张截图第二次翻译时整页命中句子缓存，走下面的早退出分支，旧代码只写「按页历史」
+        // 不写这一条 —— 于是这一页在「翻译历史」列表里看起来从来没翻过。
+        //
+        // 去重口径 = pageHash + translateFingerprint：内容完全一样，重复翻只该让那一页
+        // 「还是那一条」而不是在列表里堆出一排一模一样的记录（用户要的是「这页翻过」，
+        // 不是「翻过几次」）。真实内容变化（换引擎/换语言/改术语表）指纹就变了，照常新增。
+        fun recordTranslationHistory(finalResult: TranslationResult) {
+            ServiceLocator.appScope.launch {
+                runCatching {
+                    val fingerprint = translateKey
+                    val existing = ServiceLocator.translationHistoryRepository.findByPageHash(pageHash)
+                    if (existing != null && existing.translateFingerprint == fingerprint) {
+                        android.util.Log.d(
+                            "TranslationHistory",
+                            "history_skip reason=duplicate page=$pageHash entry=${existing.id}"
+                        )
+                        return@launch
+                    }
+                    val now = System.currentTimeMillis()
+                    ServiceLocator.translationHistoryRepository.add(
+                        TranslationHistoryEntry(
+                            id = "h${now}_${fingerprint.take(8)}",
+                            timestampMs = now,
+                            pageHash = pageHash,
+                            sourceLanguage = effective.sourceLanguage,
+                            targetLanguage = effective.targetLanguage,
+                            translateFingerprint = fingerprint,
+                            bubblesJson = serializeResult(finalResult)
+                        )
+                    )
+                }
+            }
+        }
+
         // 页面快照（2026-11-02）：按页历史要能回看原图，这个动作与「这次有没有新句子」无关
         // —— 即使整页命中句子缓存，也要给这一页留下缩略图。
         // 源图在调用方返回后会被回收，所以缩略图必须在这里同步生成（IO 线程）；
@@ -266,12 +304,15 @@ class PageTranslationResolver(
             withContext(ioDispatcher) { sentenceRepo.flushStats() }
             recordPageHistory(buildContextLines(bubbles, translatedByOriginal))
             updateCrossPageTail()
+            val cachedResult = TranslationResult(
+                bubbles.map { bubble ->
+                    bubble.copy(translatedText = translatedByOriginal[bubble.originalText] ?: bubble.originalText)
+                }
+            )
+            // 全缓存命中也要在「翻译历史」里留一条（2026-11-23）—— 见 recordTranslationHistory。
+            recordTranslationHistory(cachedResult)
             return TranslationOutcome(
-                result = TranslationResult(
-                    bubbles.map { bubble ->
-                        bubble.copy(translatedText = translatedByOriginal[bubble.originalText] ?: bubble.originalText)
-                    }
-                ),
+                result = cachedResult,
                 warningMessage = null,
                 cacheStats = cacheStats
             )
@@ -372,9 +413,13 @@ class PageTranslationResolver(
                 missing.forEachIndexed { index, bubble ->
                     // 译文归一化空白（\n/多余空格→单空格），避免 LLM 返回的换行
                     // 残留到渲染显示（如「超越……留下深刻印象\n以至于」）。
+                    // 2026-11-22：CJK 邻接的空格不是词界，是 OCR 行拼接/模型行形的残留
+                    // （「定不久后 海上」「什 么事。」），入库前一并去掉；
+                    // 拉丁/谚文词间空格保留（CjkJoinerWhitespace 口径）。
                     val value = translated.getOrElse(index) { bubble.originalText }
                         .ifBlank { bubble.originalText }
                         .replace(Regex("\\s+"), " ").trim()
+                        .let(CjkJoinerWhitespace::strip)
                     translatedByOriginal[bubble.originalText] = value
                     // 2026-10-31：带上来源标签与页面标识，句子历史页据此显示「来自哪、哪一页」。
                     updates += SentenceTranslationUpdate(
@@ -396,6 +441,7 @@ class PageTranslationResolver(
                 // 连贯的前半段；回写失败/模型没给都不影响本页渲染。
                 if (prevRawForCache != null && !prevImproved.isNullOrBlank()) {
                     val normalizedPrev = prevImproved.replace(Regex("\\s+"), " ").trim()
+                        .let(CjkJoinerWhitespace::strip)
                     val prevRaw = prevRawForCache!!
                     val prevRawNormalized = prevRaw.trim().replace(Regex("\\s+"), " ")
                     if (normalizedPrev.isNotEmpty() && normalizedPrev != prevRawNormalized) {
@@ -433,23 +479,7 @@ class PageTranslationResolver(
             // 翻译成功：带上最终译文记录页面历史（台词行是跨页上下文的数据源）。
             recordPageHistory(buildContextLines(bubbles, translatedByOriginal))
             // 历史记录仅用于展示：异步写入并隔离失败，绝不能影响翻译结果或缓存读取。
-            val historySnapshot = result
-            ServiceLocator.appScope.launch {
-                runCatching {
-                    val now = System.currentTimeMillis()
-                    ServiceLocator.translationHistoryRepository.add(
-                        TranslationHistoryEntry(
-                            id = "h${now}_${translateKey.take(8)}",
-                            timestampMs = now,
-                            pageHash = pageHash,
-                            sourceLanguage = effective.sourceLanguage,
-                            targetLanguage = effective.targetLanguage,
-                            translateFingerprint = translateKey,
-                            bubblesJson = serializeResult(historySnapshot)
-                        )
-                    )
-                }
-            }
+            recordTranslationHistory(result)
             TranslationOutcome(result = result, warningMessage = fallbackHint, cacheStats = cacheStats)
         }.getOrElse { err ->
             timer.mark("response_fail", "stage=translate reason=${err.message?.take(80)}")
@@ -745,22 +775,47 @@ data class TranslationCacheStats(
 }
 
 /**
- * 缓存命中的译文可能带着**旧 OCR 行结构**的硬换行（2026-11-20 第十一轮真机复现）：
- * 当年源头被误读成两行（ML Kit 把「정화.」读成 정/화. 两行），当时的断行机制把译文
- * 拆成「净\n化。」存进了句子缓存；后来源头修对了（MlKitSameRowLineMerger 归并一行），
- * 但缓存译文里的硬换行还在 —— 现在源头是 1 行、缓存命中上屏后渲染层照着 \n 换，
- * 「净/化。」又变回两行。行数守卫管不了文本里已有的硬换行（它只约束折行，不删换行）。
+ * 缓存命中的译文可能带着**旧 OCR 行结构**的硬换行与行拼接空格（2026-11-20/11-22）：
+ * 旧链路按源行逐行翻译、用 `\n` 存缓存；现在的链路把原文折成一行送翻、入库前归一化
+ * （`译文归一化空白`），所以**新写入的缓存不可能带 `\n`** —— 缓存里的 `\n` 全是旧结构残留。
  *
- * 口径：缓存译文的行数**多于**当前原文行数时折叠硬换行（CJK 直接拼接、其他语言用
- * 空格连接），行结构交给渲染层的行数守卫按当前原文重新安排；不多于时不动 ——
- * 引擎按当前原文分行的译文是合法形态，保留。
+ * 2026-11-20 版口径是「译文行数**多于**原文行数才折叠，不多于就保留（当作引擎按当前
+ * 原文分行的合法形态）」。真机证明这条保留分支是错的（2026-11-22 用户截图）：
+ * 「说不 / 定不久后 海上 / 会出 / 什 么事。」—— 旧缓存的行界+空格原样上屏。为什么：
+ * 三条渲染链路（`OverlayController.rebalancedBubbleText`、`WebtoonImageTranslator
+ * .balancedDrawText`、`mt-overlay-renderer.js formatBalancedLines`）对含 `\n` 的文本
+ * **全部放弃重排**、按硬换行原样画（StaticLayout / CSS pre-line 都忠实执行 `\n`），
+ * 所谓「交给渲染层的行数守卫重新安排」根本不会发生。同一份残留，翻译侧在折平、
+ * 缓存侧在保留、渲染侧在照单全收 —— 就是用户说的「代码在打架」。
+ *
+ * 口径（2026-11-22 收紧）：缓存译文**只要有硬换行就折叠**（CJK 直接拼接、其他语言用
+ * 空格连接），再把 CJK 邻接的行拼接空格清掉（`CjkJoinerWhitespace`）；行结构统一由
+ * 渲染层的行数守卫按当前框宽重新安排。纯函数、JVM 可单测（日志在调用方
+ * [foldCachedTranslation] 里，这里不碰 android.util.Log）。
  */
 internal fun collapseStaleCachedBreaks(translated: String, sourceOriginal: String): String {
-    val translatedLines = translated.split('\n')
-    val sourceLines = sourceOriginal.split('\n').count { it.isNotBlank() }
-    if (translatedLines.size <= sourceLines) return translated
-    val trimmed = translatedLines.map { it.trim() }
-    val joined = trimmed.joinToString("")
-    val isCjk = Regex("[\\u3400-\\u9FFF\\uAC00-\\uD7A3\\u3040-\\u30FF]").containsMatchIn(joined)
-    return if (isCjk) joined else trimmed.joinToString(" ")
+    val trimmed = translated.split('\n').map { it.trim() }
+    val compact = trimmed.joinToString("")
+    val isCjk = Regex("[\\u3400-\\u9FFF\\uAC00-\\uD7A3\\u3040-\\u30FF]").containsMatchIn(compact)
+    val folded = if (isCjk) compact else trimmed.filter { it.isNotEmpty() }.joinToString(" ")
+    return CjkJoinerWhitespace.strip(folded)
+}
+
+/**
+ * 缓存命中译文上屏前的统一入口：折叠旧行结构 + 清 CJK 邻接空格，并在**文本真的变了**
+ * 时打一条最小诊断日志（排障规则：稳定 Tag，能直接看到旧缓存被怎么改写）。
+ * 只在设备运行时走到；JVM 单测直接测 [collapseStaleCachedBreaks]，不经过这里。
+ */
+private fun foldCachedTranslation(cachedText: String, bubble: Bubble): String {
+    val folded = collapseStaleCachedBreaks(cachedText, bubble.originalText)
+    if (folded != cachedText) {
+        android.util.Log.d(
+            "CachedBreakFold",
+            "fold_legacy_layout bubble=${bubble.x.toInt()},${bubble.y.toInt()} " +
+                "in=${cachedText.replace("\n", "⏎").take(48)} " +
+                "out=${folded.take(48)} srcLines=" +
+                bubble.originalText.split('\n').count { it.isNotBlank() }
+        )
+    }
+    return folded
 }

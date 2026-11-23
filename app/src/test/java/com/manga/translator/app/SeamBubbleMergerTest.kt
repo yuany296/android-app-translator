@@ -1,8 +1,10 @@
 package com.manga.translator.app
 
 import com.manga.translator.translate.Bubble
+import com.manga.translator.translate.QuadPoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -118,6 +120,44 @@ class SeamBubbleMergerTest {
         assertEquals(400f / canvasWidth * 100f, merged.bubble.w, 0.01f)
         assertEquals(290f / canvasHeight * 100f, merged.bubble.h, 0.01f)
     }
+
+    @Test
+    fun mergedPairCombinesHalfQuadsIntoOnePerspectiveQuad() {
+        // 2026-11-22（用户「倾斜文本最后一行斜度不对」）：两半各自带四边形时，合并块的
+        // 四边形 = 「上半顶边 + 下半底边」的梯形。原来只继承上半的（`copy` 原样带走），
+        // 末行倾角跟着上半走 —— 真机匾额下发底边 8.5°，末行真值 7.25°。
+        val upperQuad = listOf(
+            percentPoint(300f, 1150f), percentPoint(700f, 1178f),
+            percentPoint(700f, 1195f), percentPoint(300f, 1167f)
+        )
+        val lowerQuad = listOf(
+            percentPoint(300f, 1205f), percentPoint(700f, 1222f),
+            percentPoint(700f, 1340f), percentPoint(300f, 1323f)
+        )
+        val upper = SeamDetection(
+            bubble("안녕하").copy(polygon = upperQuad),
+            SeamBox(300f, 1050f, 700f, 1195f),
+            SeamBox(300f, 1050f, 700f, 1195f)
+        )
+        val lower = SeamDetection(
+            bubble("세요").copy(polygon = lowerQuad),
+            SeamBox(300f, 1205f, 700f, 1340f),
+            SeamBox(300f, 1205f, 700f, 1340f)
+        )
+        val plan = plan(listOf(upper, lower))
+        assertEquals(1, plan.pairedBottomSeam)
+        val polygon = plan.owned.single().bubble.polygon
+        assertNotNull("合并块必须带跨缝梯形", polygon)
+        // 顶点顺序 TL/TR/BR/BL（百分比）：TL/TR 来自上半的四边形，BR/BL 来自下半的。
+        assertEquals(1150f / canvasHeight * 100f, polygon!![0].y, 0.5f)
+        assertEquals(1178f / canvasHeight * 100f, polygon[1].y, 0.5f)
+        assertEquals(1340f / canvasHeight * 100f, polygon[2].y, 0.5f)
+        assertEquals(1323f / canvasHeight * 100f, polygon[3].y, 0.5f)
+    }
+
+    /** 拼接图像素 → 百分比（测试辅助）。 */
+    private fun percentPoint(px: Float, py: Float): QuadPoint =
+        QuadPoint(px / canvasWidth * 100f, py / canvasHeight * 100f)
 
     @Test
     fun twoHalvesAtTopSeamAreMergedAndClippedIntoCurrentImage() {

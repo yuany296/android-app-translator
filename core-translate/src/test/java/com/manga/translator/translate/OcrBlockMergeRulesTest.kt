@@ -371,4 +371,129 @@ class OcrBlockMergeRulesTest {
         assertFalse(decision.merge)
         assertEquals(OcrMergeReason.FONT_SCALE, decision.reason)
     }
+
+    // ------------------------------------------------------------------
+    // 标点尾巴碎片（2026-11-22 用户反馈「……和问号识别到了，但框没有包含它」）：
+    // `……？` 尾巴被 OCR 单独成块，省略号的点在字身中部、块框只有正文的五六成高，
+    // FONT_SCALE 必拒 → 尾巴渲染成独立小气泡、原文字脚露在盖板外。
+    // 判据：恰有一方是纯标点尾巴 + 行方向间距贴着段落上限。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun punctuationTailFragmentBelowParagraphMerges() {
+        val upper = block(0, "글이 길게 이어지는 문장입니다……", 100f, 100f, 400f, 140f)
+        val tail = block(1, "…?", 220f, 150f, 280f, 170f) // 高 20 = 正文的 0.5 倍
+        val decision = OcrBlockMergeRules.shouldMerge(upper, tail)
+        assertTrue(
+            "标点尾巴应并入段落跳过字号闸（actual=${decision.reason} gap=${decision.gapPx}）",
+            decision.merge
+        )
+        assertEquals(OcrMergeReason.PARAGRAPH, decision.reason)
+    }
+
+    @Test
+    fun punctuationTailOneLineBelowStillMerges() {
+        // 2026-11-23 现场（用户截图「译文下面还挂着一行 …？」）：尾巴挂在段末下方
+        // **整整一行**处（gap = 40 = 正文行高）。旧口径拿 avgLineHeight(40,20)=30 × 1.1
+        // = 33 当上限 → GAP 拒 → 尾巴自己成泡、原文原样留在译文下面。
+        // 碎片对的间距分母改用 max(两块行高) = 正文行高（×1.5）。
+        val upper = block(0, "글이 길게 이어지는 문장입니", 100f, 100f, 400f, 140f)
+        val tail = block(1, "…?", 220f, 180f, 280f, 200f) // 与正文间距 40 = 1.0×正文行高
+        val decision = OcrBlockMergeRules.shouldMerge(upper, tail)
+        assertTrue(
+            "尾巴在段末下方一行处也应并入（actual=${decision.reason} gap=${decision.gapPx} " +
+                "lh=${decision.lineHeightPx}）",
+            decision.merge
+        )
+    }
+
+    @Test
+    fun punctuationTailTooFarBelowDoesNotMerge() {
+        // 对照：间距 2.5×正文行高 = 隔了一整段，尾巴不该被吞进来。
+        val upper = block(0, "글이 길게 이어지는 문장입니", 100f, 100f, 400f, 140f)
+        val tail = block(1, "…?", 220f, 240f, 280f, 260f) // 间距 100 = 2.5×40
+        val decision = OcrBlockMergeRules.shouldMerge(upper, tail)
+        assertFalse("隔一段的尾巴不是同一段", decision.merge)
+        // 拒绝原因可能是字号闸（碎片的行高只有一半）或间距闸，都表示「没并进来」。
+        assertTrue(
+            "拒绝原因应为字号/间距（actual=${decision.reason}）",
+            decision.reason == OcrMergeReason.FONT_SCALE || decision.reason == OcrMergeReason.GAP
+        )
+    }
+
+    @Test
+    fun twoPunctuationFragmentsDoNotMerge() {
+        // 对照：两侧都是纯标点（两条尾巴）不适用碎片例外。
+        val a = block(0, "……", 100f, 100f, 220f, 120f)
+        val b = block(1, "…?", 100f, 150f, 220f, 170f)
+        val decision = OcrBlockMergeRules.shouldMerge(a, b)
+        assertFalse("两条标点尾巴不该并成一段", decision.merge)
+    }
+
+    @Test
+    fun punctuationTailFragmentAtMisalignedCornerStillMerges() {
+        // 尾巴挂在段落右下角（既不居中也不贴左边缘）：对齐闸对尾巴碎片豁免。
+        val upper = block(0, "글이 길게 이어지는 문장입니다……", 100f, 100f, 400f, 140f)
+        val tail = block(1, "…?", 405f, 150f, 465f, 170f)
+        val decision = OcrBlockMergeRules.shouldMerge(upper, tail)
+        assertTrue(
+            "挂在末尾的尾巴应并入段落（actual=${decision.reason} gap=${decision.gapPx}）",
+            decision.merge
+        )
+    }
+
+    @Test
+    fun punctuationTailFragmentWithMismatchedOrientationStillMerges() {
+        // 现场第三轮（2026-11-22「……和问号还是没进框」）：`…?` 尾巴块瘦高
+        // （点+问号竖着排，高 ≥ 2×宽）被 isVerticalColumn 误判成竖排列，
+        // 与横排正文构成 ORIENTATION 拒绝 —— 连碎片例外都走不到。
+        // 尾巴的纵横比没有语义，不再作取向证据。
+        val host = block(0, "뭐지", 622f, 721f, 847f, 807f)
+        val tail = block(1, "…?", 860f, 745f, 882f, 795f) // 22x50：竖排误判 + 字号差 0.58
+        assertTrue(
+            "尾巴块应按竖排误判前的形态并入正文",
+            TextLineGeometry.isVerticalColumn(tail)
+        )
+        val decision = OcrBlockMergeRules.shouldMerge(host, tail)
+        assertTrue(
+            "取向矛盾的尾巴碎片仍应并入正文（actual=${decision.reason}）",
+            decision.merge
+        )
+    }
+
+    @Test
+    fun realVerticalColumnNextToHorizontalTextStillRejectedByOrientation() {
+        // 对照：真正带实义字的竖排列与横排正文相遇，取向闸照常生效
+        //（碎片豁免不许把这一类也放进来）。
+        val horizontal = block(0, "가로문장입니다", 100f, 100f, 400f, 140f)
+        val column = block(1, "세로쓰기", 420f, 90f, 460f, 300f)
+        assertTrue(TextLineGeometry.isVerticalColumn(column))
+        val decision = OcrBlockMergeRules.shouldMerge(horizontal, column)
+        assertFalse("实义竖排列与横排正文不是一段", decision.merge)
+        assertEquals(OcrMergeReason.ORIENTATION, decision.reason)
+    }
+
+    @Test
+    fun realWordSmallBlockIsStillRejectedByFontScale() {
+        // 对照：下方小块是**实义短词**（不是标点尾巴）且行高差过大 → 字号闸仍然生效。
+        val upper = block(0, "글이 길게 이어지는 문장입니다", 100f, 100f, 400f, 140f)
+        val lower = block(1, "끝", 220f, 150f, 280f, 170f) // 高 20 = 正文的 0.5 倍
+        val decision = OcrBlockMergeRules.shouldMerge(upper, lower)
+        assertFalse("实义词的字号差仍应拒绝", decision.merge)
+        assertEquals(OcrMergeReason.FONT_SCALE, decision.reason)
+    }
+
+    @Test
+    fun punctuationFragmentTextDetection() {
+        assertTrue(OcrBlockMergeRules.isPunctuationFragmentText("…?"))
+        assertTrue(OcrBlockMergeRules.isPunctuationFragmentText("……"))
+        assertTrue(OcrBlockMergeRules.isPunctuationFragmentText("！！"))
+        assertFalse(OcrBlockMergeRules.isPunctuationFragmentText("끝"))
+        assertFalse(OcrBlockMergeRules.isPunctuationFragmentText("哇……这"))
+        assertFalse(OcrBlockMergeRules.isPunctuationFragmentText(""))
+        assertFalse(
+            "超过长度上限的标点串不算尾巴碎片",
+            OcrBlockMergeRules.isPunctuationFragmentText("……？！……？！……？！")
+        )
+    }
 }

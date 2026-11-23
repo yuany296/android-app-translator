@@ -3,6 +3,7 @@ package com.manga.translator.translate
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -28,6 +29,35 @@ class TextQuadGeometryTest {
         QuadPoint(480f, 280f),
         QuadPoint(80f, 160f)
     )
+
+    @Test
+    fun `perspective floor rejects near horizontal trapezoid`() {
+        // 2026-11-22 回归闸（用户「图上没倾斜却被判斜」）：水平文字的墨迹噪声
+        // 也能量出 1~3° 的角，任何一边贴地 → 不算透视梯形（该块按水平处理）。
+        val tilted = tiltedQuad() // 上边 ≈16.7°，下边 ≈ -4.2°（绝对值 ≥3）
+        assertTrue(TextQuadGeometry.isPerspectiveQuad(tilted))
+        // 下边贴地（≈0.5°）：整块按水平处理
+        val flatBottom = listOf(
+            QuadPoint(100f, 100f),
+            QuadPoint(500f, 220f),
+            QuadPoint(500f, 280f),
+            QuadPoint(100f, 280f)
+        )
+        assertTrue(!TextQuadGeometry.isPerspectiveQuad(flatBottom))
+        val (topDeg, bottomDeg) = TextQuadGeometry.edgeAnglesDeg(flatBottom)!!
+        assertTrue(kotlin.math.abs(bottomDeg) < TextQuadGeometry.PERSPECTIVE_NOISE_FLOOR_DEG)
+        assertTrue(kotlin.math.abs(topDeg) > TextQuadGeometry.PERSPECTIVE_NOISE_FLOOR_DEG)
+        // 双边都贴地（纯水平 + 噪声）：明确不算
+        val noisyHorizontal = listOf(
+            QuadPoint(100f, 100f),
+            QuadPoint(500f, 112f),
+            QuadPoint(500f, 168f),
+            QuadPoint(100f, 154f)
+        )
+        assertTrue(!TextQuadGeometry.isPerspectiveQuad(noisyHorizontal))
+        // 顶点数不对 → false
+        assertTrue(!TextQuadGeometry.isPerspectiveQuad(tilted.subList(0, 3)))
+    }
 
     @Test
     fun `single block quad becomes percent polygon`() {

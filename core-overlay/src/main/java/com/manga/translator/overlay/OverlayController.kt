@@ -30,6 +30,7 @@ import android.widget.TextView
 import com.manga.translator.overlay.erase.ErasePatch
 import com.manga.translator.translate.BalancedLineBreaker
 import com.manga.translator.translate.Bubble
+import com.manga.translator.translate.CjkJoinerWhitespace
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -384,7 +385,10 @@ var truncatedCount = 0
                 "RenderDebug",
                 "bubble=${indexed.index} bgType=${bubble.bgType} layout=${bubble.layout}"
             )
-            val translatedRaw = bubble.translatedText.ifBlank { bubble.originalText }
+            // 2026-11-22：渲染入口兜底 —— 译文里 CJK 邻接的空格是 OCR 行拼接/旧行结构
+            // 的残留（「定不久后 海上」「什 么事。」），上屏前清掉；拉丁/谚文词间空格
+            // 保留。接缝合并等路径的空格连接也在这里一并清掉。
+            val translatedRaw = CjkJoinerWhitespace.strip(bubble.translatedText.ifBlank { bubble.originalText })
             val useVerticalLayout = isVerticalLayoutBubble(bubble, translatedRaw)
             val normalizedTranslatedText = if (useVerticalLayout) {
                 normalizeVerticalLayoutText(translatedRaw)

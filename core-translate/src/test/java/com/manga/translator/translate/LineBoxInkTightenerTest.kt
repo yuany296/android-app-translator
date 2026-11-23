@@ -98,6 +98,38 @@ class LineBoxInkTightenerTest {
         )
     }
 
+    /**
+     * 遮罩补齐用 `edgeGateRatio = 0`：**行尾稀疏的点必须留下**（2026-11-23）。
+     *
+     * 真机 `알았습니다...`：ML Kit 只认出行框到点串之前，块框（内容框）却把点框住了。
+     * 遮罩要按「块框内还有没有墨」来补，所以这一档不能按密度筛 —— 标点的逐列投影
+     * 只有 3 个像素，峰值列 50 → 15% 闸门（7）会把它当噪声裁掉，正好裁掉要补的东西。
+     */
+    @Test
+    fun maskFillGateKeepsSparseTrailingDots() {
+        val width = 400
+        val height = 80
+        val luma = makeLuma(
+            width, height, base = 240,
+            paint = listOf(
+                Triple(20..200, 15..65, 10),            // 正文（列投影 50）
+                Triple(300..310, 40..43, 10),           // 点 1（列投影 3）
+                Triple(340..350, 40..43, 10)            // 点 2（列投影 3）
+            )
+        )
+        // 默认闸门：点被当噪声 → 右缘停在正文右侧，不会伸到点串。
+        val strict = LineBoxInkTightener.tighten(
+            luma, width, height, textLuma = 10, bgLuma = 240
+        )!!
+        assertTrue("strict right=${strict[2]}", strict[2] < 300)
+
+        // 补齐闸门（0）：只问有没有墨 → 右缘覆盖到最后一个点。
+        val loose = LineBoxInkTightener.tighten(
+            luma, width, height, textLuma = 10, bgLuma = 240, edgeGateRatio = 0f
+        )!!
+        assertTrue("loose right=${loose[2]}", loose[2] >= 350)
+    }
+
     /** 只有一些散亮斑（峰值列不足 / 总量不足 / 收紧面积过小）→ 放弃，不产框。 */
     @Test
     fun specksOnlyGivesUp() {

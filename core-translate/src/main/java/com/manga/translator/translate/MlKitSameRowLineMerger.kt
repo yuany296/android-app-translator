@@ -98,7 +98,9 @@ internal object MlKitSameRowLineMerger {
         return block.copy(
             text = mergedTexts.filter { it.isNotBlank() }.joinToString("\n"),
             lineCount = mergedBoxes.size,
-            lineBoxes = mergedBoxes
+            lineBoxes = mergedBoxes,
+            // 同行归并后行集合变了，源块四边形不再对应（2026-11-21）。
+            polygon = null
         )
     }
 

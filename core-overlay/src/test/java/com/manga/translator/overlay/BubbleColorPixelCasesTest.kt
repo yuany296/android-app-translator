@@ -259,6 +259,68 @@ class BubbleColorPixelCasesTest {
     }
 
     @Test
+    fun redOnPinkGradient_looseBoxNeverTurnsBlack() {
+        // 真机案例（2026-11-22 用户反馈）：红字 + 白→粉渐变泡，OCR 内容框偏松时
+        // 环采样整圈落在泡外的暗色场景上 → bg=#020203、墨色=泡内粉底，
+        // 渲染成「黑盖板 + 粉白字」。修复 = 内部底色复核：环底色必须真实出现在
+        // 文字背后，否则改用内部众数色（字行间露出的真实底色）。
+        // 任何一档内容框采出「暗底 / 非红字」都算复现。
+        val (source, width, height) = loadRaw("red-pink-gradient.raw")
+        // 前 3 档 = 文字块本体到贴泡内壁（正常拟合波动范围），第 4 档 = 框松出泡外。
+        val rects: List<Array<Float>> = listOf(
+            arrayOf(28.7f, 36.6f, 74.6f, 71.4f),
+            arrayOf(25f, 33f, 78f, 75f),
+            arrayOf(20f, 22f, 84f, 92f),
+            arrayOf(10f, 10f, 90f, 98f)
+        )
+        rects.forEach { rect ->
+            val colors = BubbleColorExtractor().extract(
+                source, width, height,
+                bubble(contentL = rect[0], contentT = rect[1], contentR = rect[2], contentB = rect[3]),
+                inkDebugLog = { line -> log("red-pink-gradient ${rect.joinToString(",")} " + line) }
+            )
+            println(describe("red-pink-gradient rect=${rect.joinToString(",")}", colors))
+            val label = "red-pink-gradient rect=${rect.joinToString(",")}"
+            // 底色必须亮：相对亮度 ≥ 0.72（白/粉底），绝不允许黑画面当底色。
+            assertTrue(
+                "$label 底色应为亮色（实际 ${hex(colors.bgColor)}）",
+                com.manga.translator.overlay.BubbleBackgroundPolicy.isBright(colors.bgColor)
+            )
+            val r = channel(colors.textColor, 'r')
+            val g = channel(colors.textColor, 'g')
+            val b = channel(colors.textColor, 'b')
+            assertTrue(
+                "$label 应为红系文字（实际 ${hex(colors.textColor)}）",
+                r > g && r > b && (r - g) >= 40
+            )
+            assertTrue(
+                "$label 描边应为白（实际 ${hex(colors.strokeColor)}）",
+                colors.strokeColor == 0xFFFFFFFF.toInt()
+            )
+        }
+        // solid 容器边带路线回归：真泡外框（内缩边带）应采到粉白底 + 红字。
+        val colorsSolid = BubbleColorExtractor().extract(
+            source, width, height,
+            bubble(
+                contentL = 28.7f, contentT = 36.6f, contentR = 74.6f, contentB = 71.4f,
+                bgType = "solid",
+                outerL = 19f, outerT = 21f, outerR = 84f, outerB = 93f
+            ),
+            inkDebugLog = { line -> log("red-pink-gradient solid " + line) }
+        )
+        println(describe("red-pink-gradient solid", colorsSolid))
+        assertTrue(
+            "solid 路线底色应为亮色（实际 ${hex(colorsSolid.bgColor)}）",
+            com.manga.translator.overlay.BubbleBackgroundPolicy.isBright(colorsSolid.bgColor)
+        )
+        assertTrue(
+            "solid 路线应为红系文字（实际 ${hex(colorsSolid.textColor)}）",
+            channel(colorsSolid.textColor, 'r') > channel(colorsSolid.textColor, 'g') &&
+                channel(colorsSolid.textColor, 'r') - channel(colorsSolid.textColor, 'g') >= 40
+        )
+    }
+
+    @Test
     fun blackOnWhiteBubble_staysBlack() {
         val (source, width, height) = loadRaw("white-bubble-control.raw")
         val colors = BubbleColorExtractor().extract(

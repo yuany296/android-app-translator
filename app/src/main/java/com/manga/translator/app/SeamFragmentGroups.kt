@@ -364,9 +364,20 @@ internal object SeamFragmentGroups {
         val text = uniqueTextItems.map { it.bubble.originalText.trim() }
             .filter { it.isNotEmpty() }
             .joinToString("\n")
-        val lineCount = mergedLineCount(uniqueTextItems)
-        val lineBoxes = ordered.flatMap { it.bubble.lineBoxes.orEmpty() }
-            .takeIf { it.isNotEmpty() }
+        // 行数 / 逐行框必须**同源**（2026-11-21）：先把各碎片的逐行框按视觉行去重，
+        // 去重后的条数就是行数。否则会出现「行数按视觉行算（4）、行框只有 2 条」的半套
+        // 数据 → 行高量偏、`maskRect` 只盖住那几行，其余行的字从盖板两侧露出（模拟器实测）。
+        // 任一块缺行框 → 整组丢弃，退回「块框 ÷ 行数」老路径。
+        val allBoxes: List<FloatArray>? = if (uniqueTextItems.all { !it.bubble.lineBoxes.isNullOrEmpty() }) {
+            TextLayoutMetrics.dedupeLineBoxes(
+                uniqueTextItems.flatMap { item -> item.bubble.lineBoxes.orEmpty() },
+                vertical = false
+            ).takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val lineCount = allBoxes?.size ?: mergedLineCount(uniqueTextItems)
+        val lineBoxes = allBoxes
         val rotations = ordered.mapNotNull { it.bubble.rotationDeg }
         val rotation = if (rotations.isEmpty()) null else rotations.average().toFloat()
         val bubble = base.bubble.copy(

@@ -1,5 +1,367 @@
 # Todolist
 
+## 98. 用户 2026-11-21 晚：跨页气泡残影根修三——倒序处理时接缝带摘不到下一侧半块
+
+### 一、现场与定位（真机 RIDI《던전을 그리는 화가》17화）
+
+- 用户截图：一个大泡里「내가」原字露出 + 半截淡韩文 + 残留译文「日记里」叠在上面
+  （「单页的截页的识别结果又出来了。和合成的图的识别重叠了。有重影了。」）。
+- WebView CDP 取证（`adb forward` + Runtime.evaluate，诊断脚本存 `.scratch/cdp-eval.ps1`）：
+  - `mt34` 场景含顶边碎片泡 b0「日记里」（`y=0, h=4.53%`，bg=none 无盖板，原字透出）；
+  - 接缝带 `mt38|mt34` 在屏（own 侧 mt38 半块已摘，`textNodes=0`），但 mt34 的 b0 **从未被摘**；
+  - 残影 = 原字（接缝带被用户点成「原文」peek 时全透明）+ mt34 碎片泡的译文/盖板 同屏叠加。
+- 根因（日志 `seam_dispatch own=mt38 next=mt34` + 处理时序还原）：
+  **倒序处理**——下一张（mt34）先翻（当时 `topH=0`，没收到移交，场景只有自己 OCR 的
+  `b*` 气泡），上一张（mt38）后翻才产出接缝带。`SeamBandScene.nextBubbleIds` 由管线写成
+  `c${crossOut.size}`（假定「下一张稍后翻译时会拿移交建出 c0」），在已定稿的 mt34 场景里
+  **指向不存在的节点** → `suppressBubble` 摘 0 个 → 下半块残留 = 「单页截页的识别结果」
+  叠在「合成图的识别」（接缝带）上。§95 的 `seamHalfSuppress` 只保证「重贴后按登记再摘」，
+  登记的 id 本身错了它也无能为力。
+
+### 二、实现
+
+- `SeamNextBubbleResolver`（纯函数 + 7 条单测）：接缝带下发前，若下一张图场景**已渲染**
+  （`renderedScenes[nextImage.src]` 存在）且 payload 的 id 不全在其中，按几何解析真实 id：
+  - 带越过本图下缝的深度 = `(band_top + band_h - top_h) - source_h`（本图源图像素；
+    下条带本就从下一张图顶部裁出、显示宽度一致，像素深度同刻度）；
+  - 带在下一张图上的投影 = x ∈ [band_left, band_left+band_w]（本图源宽百分比）、
+    y ∈ [0, 越缝深度 ÷ 下一张图源高]；
+  - **中心点**落在投影内的下一张场景气泡 = 要摘的半块（中心判定防误伤邻居：
+    带框含排版外扩，邻居可能碰到边但中心不会）；
+  - 下一张还没翻（正向顺序）、payload id 全部存在、几何不命中三种情况都原样返回
+    payload，行为与改动前一致。
+- `EmbeddedBrowserScreen.afterScenePlaced`（两条下发路径的汇合点）：下发前调用
+  `resolveNextBubbleIds`（局部函数，读 `renderedScenes`），改动发生时打
+  `seam_next_ids_resolve own=.. next=.. payload=.. resolved=.. scene=..`；
+  `seamBySrc` 缓存、`seamSuppress` 登记、渲染层 JSON 全部用换好的 `SeamBandScene`。
+
+### 三、验证
+
+- 单测 `SeamNextBubbleResolverTest` 7/7（用例几何数字取自真机 logcat 现场）。
+- 真机复现触发：新会话从章节中部起翻后向上回滚，日志命中
+  `seam_next_ids_resolve own=mt80 next=mt73 payload=[c0] resolved=[b0, b1] scene=[b0, b1]`
+  → `seam_dispatch ok=true`；
+- 观感：原残影泡（mt85|mt83「내가 알기로」）现渲染为一块干净盖板「据我所知 …」，
+  无「日记里」碎片、无露字；下方泡「我现在应该还在和乔瓦尼同步中才对。」完好。
+
+## 99. 用户 2026-11-22 第十三轮：倾斜文本末行斜度不对（墨迹行带重切 + 带内屏蔽）
+
+### 一、定位
+
+- 用户：「倾斜文本形变还是有点问题，最后一行斜度不对。别的项目是怎么做的？找找参考」。
+- 现场：`emulator-5554`→后来自建 `Pixel_8`（emulator-5556），RIDI 匾额页（quests 任务牌，
+  3 行斜排金字，行角 11.6° / 9.75° / 8.05°——基线拟合实测）。
+- 量法（可复现）：`blob→canvas` 取页面原图，金墨迹 mask + 投影扫描 / 每列墨迹底缘
+  鲁棒基线拟合（`.verify/measure_tilt4.py`、`.verify/baseline_fit.py`）。
+- DOM 实测：宿主下发 `text_polygon` 上边 11.46° / 下边 8.47°（像素空间），渲染末行 8.25°。
+- 根因链（`ink_tilt` 探针 + `ocr_texts_dropped` 日志钉死）：
+  1. **行分组被斜排 AABB 骗了**：斜排行的外接框高度 = 字高 + 行宽×sinθ（182px），
+     相邻行 y 重叠 51% ≥ `SAME_LINE_OVERLAP`(0.45) → 3 行被并成 2「行」
+     （`ocr_texts_dropped: blocks=4` 三行块齐全，`lines=2 lb=2`）；
+  2. **末行窗口混进邻行**：`estimateLineTiltQuadPx` 拿「最后一个行框」当末行，
+     它实际跨了两行 → 底边角度取了「两行混合」的 ~8.5°，且未行真值 8.05° 被埋掉；
+  3. Paddle 精确逐行四边形在合块后丢弃（`mergedTiltQuadOf` 倾角差 > 8° 直接返回 null）。
+
+### 二、参考项目调研（用户点名要看）
+
+- **BallonsTranslator**（`textblock.py`）：块角 = 所有行方向**向量和的 atan2**（≈均值），
+  |角|<3° 死区；渲染时整块**一个 rotate**（`get_transformed_region` 的逐行单应只用于 OCR 取字，
+  不用于渲染）。**不做逐行透视渲染**。
+- **manga-image-translator**（`mit_merge_textlines`）：`angle = mean(各行角度)` → 整块单角度渲染。同上。
+- **本工程前身浏览器扩展**（`C:\homework\translator`，`layout/placement.js`）：
+  块角 = 可信行角的**中位数**（`geometryReliability !== "fallback"` 过滤）；
+  行间倾角差 > 8° 拆成不同块；DOM 渲染 `translate(-50%,-50%) rotate(中位角)`。
+  行分组用**旋转投影**（`ocr-display-geometry.js buildRotatedClusterRows`：
+  行中心投影到法向轴再按距离分行）——不是裸 y 重叠。
+- 结论：**三家全部是「单角度整块旋转」，没有一家做逐行透视**；我们的 matrix3d 梯形
+  保真度更高，但对输入数据质量敏感——这正是翻车点。参考项目最值得抄的是
+  「逐行几何来自墨迹投影，不来自 OCR 分组」。
+
+### 三、实现（core-translate + app）
+
+- `TextSkewEstimator.inkRowBands`（新，纯 Kotlin + 单测）：窗口墨迹按块级投影角旋转，
+  1px 行直方图 + 平滑 + 0.10×峰值阈值切「**墨迹行带**」，每条带给 AABB 与 **ry 区间**。
+- `WebtoonImageTranslator.estimateLineTiltQuadPx` v2：先按行带重切，取**首、末行带**
+  重建透视梯形（`band_quad=ok(top/bot)` 探针）；行带不足 / 重建失败退回逐行框老路径。
+- `lineTiltQuadFromWindow` 支持**带内屏蔽**：斜排行的 AABB 与相邻行重叠（真机第 3 行
+  窗口混进第 2 行尾部），量角前把 ry 带外像素抹成窗口众数（背景色）。
+- `WebtoonImageTranslator` 字号闸：`quadThickness÷行数` 明显超过行框中位数
+  （>1.35×，`QUAD_PITCH_SANITY_RATIO`）时退回中位数——行数被少算时不再把整段行距
+  算进字高（匾额现场：跨 3 行梯形 ÷ 2 = 217px，真值 ~66-71px）。
+- `PaddleOcrBlockMerger.mergedTiltQuadOf`：倾角**渐变**（spread 8~14°，
+  `MERGED_TILT_PERSPECTIVE_SPREAD_DEG`）不再丢四边形，改用
+  `TextQuadGeometry.mergeLineQuads` 把检测器精确逐行 quad 拼成透视梯形（Paddle 路径）。
+- `SeamBubbleMerger.mergeDetections`：两半都有四边形时像素空间拼跨缝梯形
+  （`mergePairPolygons`），不再只继承上半的（末行倾角跟着上半走）。
+- `MTSEAM` 日志加 `poly=`（4 顶点），`ink_tilt` 探针加 `bands=N@deg band_quad=(top/bot)`。
+
+### 四、验证
+
+- 单测全绿：`TextSkewEstimatorBandTest`（新 3 条）、`PaddleOcrBlockMergerTest`
+  （+2：渐变倾角保留透视梯形 / spread 过大仍轴对齐）、`SeamBubbleMergerTest`
+  （+1：两半四边形拼跨缝梯形）；JS 验收 293/293。
+- 上机（Pixel_8 AVD 自建实例，RIDI 会话随 AVD 数据恢复）：匾额页探针
+  `skew=9.0 bands=3@9.0 band_quad=ok(11.50/8.50)`——行带正确切出 3 行（原文 3 行），
+  梯形上下边 11.50° / 8.50°。
+- 渲染实测（金墨迹投影量法）：译文第 1 行 11.50°（原文 11.63°）、末行 8.25°
+  （原文末行基线拟合 8.05°，投影平台 7.5~8.5°）——**两端误差 ≈0.1~0.2°**；
+  对比图 `.verify/plaque_compare_final2.png`。
+- 遗留（非本轮，见 HumanTODO）：该泡 `lines=2`（行分组把斜排 AABB 当同行）→
+  字号基线 `lineH=231` 仍偏大；行尾 `)` 残字（盖板框短 36px）。参考项目
+  `buildRotatedClusterRows` 的旋转投影分组是下一步的正解。
+
+### 五、追加一：底边角度改取**基线拟合**（用户「底边应该取底边的角度」）
+
+- 用户点破后补的最后一刀：行投影锐度在真值附近是**宽平台**（末行 7~9° 的 Σh² 差
+  < 2%，扫出 8.5 还是 9.0 全凭采样），而**基线是直的**——
+  `TextSkewEstimator.baselineAngleFromLuma`（新）：每列墨迹最低点 + 两轮离群剔除的
+  线性拟合；行带路径量角时优先用基线角（与矩形角差 >12° 才退回投影口径）。
+- **ry 掩膜改单侧**：双向掩膜会把本行边缘的字缘像素误删——JVM 真数据测试实锤
+  双向 9.63° vs 单侧 8.38°（真值 8.05）。底缘拟合取「每列最低墨迹」，上方邻行的
+  墨迹天然不会被取到，只需挡「带下方」的下一行字尾。
+- JVM 真数据测试 `TextSkewBaselineRealDataTest`（`.verify/orig_luma.bin` 本地数据，
+  缺文件自动跳过）：未掩膜 8.17° / 单侧掩膜 8.38°（真值 8.05°）。
+
+### 六、追加二：**回退 Paddle 透视分支 + 3° 死区**（用户「好多地方被误认为有倾斜」）
+
+- 用户反馈：不少图上**没有倾斜**的地方被判成斜的了。根因 = 当天上午加的
+  `mergedTiltQuadOf`「倾角渐变(8~14°)拼透视梯形」分支：Paddle 对水平文字的检测框
+  自带 ±2~5° 角度噪声，两行噪声差落进 8~14° 是常事 → 水平块拿到斜四边形。
+- 按用户指示**回退该分支**（`spread > 8°` 恢复为丢四边形）——参考项目
+  （BallonsTranslator / manga-image-translator）对倾斜一律**单角度 + 3° 死区**，
+  不做逐行透视；透视梯形只留给墨迹行带路径。
+- **3° 死区闸**：`TextQuadGeometry.isPerspectiveQuad`（新，纯函数 + 单测）——
+  梯形上/下边的绝对倾角都要 ≥ 3° 才承认透视；宿主行带路径与逐行框回退路径的
+  产物都要过这道闸，贴地的一律当水平（不渲染倾斜）。
+- 夹具页方案按用户指示放弃（「不用夹具了，用这个截图吧」）：
+  `TextSkewBaselineRealDataTest.fullTiltChainOnUserScreenshot`（新）用**用户提供的
+  匾额原图**（555×616，`.verify/user_plaque_luma.bin`，缺文件自动跳过）钉整条链：
+  块投影角 ≈9.8°、行带 3 条、首行基线 ≈11.4°、末行基线 ≈7.8°、梯形 11.4/7.9
+  且 `isPerspectiveQuad` 通过（真值 11.3~11.6 / 7.3~8.2）。
+- 全部单测 + JS 293/293 复绿；APK 已装 Pixel_8（emulator-5556）。
+  现场复测受阻：17 话与 16 话的 RIDI 租期到期（「대여 기간이 만료」），
+  等用户续租后按 HumanTODO 复测。
+
+
+
+## 97. 用户 2026-11-21 第十二轮：Paddle 排版跟 ML Kit 同步（逐行框接入）
+
+### 一、定位
+
+- 用户：「paddle 这个排版有问题……目标是行数和字号都尽量还原原文……
+  之前只改了 ML Kit 的，paddle 也需要同步一下，好像还有行距的这些修改」。
+- 现象（模拟器 `emulator-5554`，OCR=Paddle）：同一页里带气泡的对话
+  `바깥에 / 다녀와 보니 / 차이가 확실히 / 느껴진다.` 译文 **29.4px**（原文按
+  字形量约 22~24px），整块比原文高、贴近气泡上沿；行距固定 1.25（渲染层默认）。
+- 日志证据：`ink_tilt: lit=0/0[] |b0 lineH=88.0 lines=4 lb=0` —— `lb=0` 说明
+  **没有逐行框**，字号只能退回 `块框高 ÷ 行数`（含行距，n 行时误差
+  `(2×行距 + 字高) ÷ 3` 起）；DOM 上 14 个节点 `--mt-line-height` 全是默认 1.25。
+- 根因：昨天的「版式跟原文」（§95）与行距测量全部依赖 `Bubble.lineBoxes`，
+  而它只有 ML Kit 有（`Text.Line.boundingBox`）；Paddle 只在
+  `PaddleOcrBlockMerger.mergeGroupToBlock` 里给了 `lineCount`。
+
+### 二、实现
+
+- `PaddleOcrBlockMerger`：
+  - 横排合并块用已有的 `groupByRows` 产出**逐行框**（同一行的多个碎片取并集），
+    与 `lineCount` 同源；
+  - **单块也补一条行框 = 自己的框**（`withSelfLineBox`，条件：带四边形 + 非竖列 +
+    尚未有行框）。Paddle 最普遍的形态就是「一行一个 quad」，气泡由多个单行块拼成，
+    不补这类块 = 整条气泡仍然没有行框（第一版就是漏了这条，真机 `lb=0` 依旧）。
+- `TextLayoutMetrics.dedupeLineBoxes`（纯逻辑 + 6 条单测）：逐行框按**视觉行**去重
+  （中心距 < 0.55×行高 = 同一行，取并集；竖排按列宽）。接缝重叠区会把同一行报两次，
+  去重后**条数就等於行数**，两者同源。
+- 三处「拼气泡」的地方统一走「去重后条数 = 行数、否则整组不要行框」：
+  `BubbleFirstRegionPlanner`（逐块拼泡）、`WebtoonImageTranslator.buildLocalBubbleFromGroup`
+  （本地兜底分组）、`SeamFragmentGroups` / `SeamBubbleMerger.mergeDetections` /
+  `SeamBubbleTailMerger`（接缝成组与半截字配对）。
+- `SeamBubbleMerger.clipDetection`：裁到可见区时**保留可见区内的行框**（行数 =
+  留下的条数），不再按比例折算行数却留着整块行框。
+- `resolveFinalBubbles`：新增一致性闸 `boxes.size == lineCount`（竖排豁免）——
+  半套行框一律当没有，宁可退回「块框 ÷ 行数」，也不让 `maskRect` 只盖住其中几行。
+- 接缝带：`SeamBubbleGeometry.lineSpacingRatio` → `buildSeamBubble` 下发
+  `line_spacing_ratio`，接缝气泡也按原文行距排。
+- 新的诊断日志：`MTSEAM id=.. src=.. boxes=.. cover=WxH text=..`
+  （行数/行框/盖板三者是否自洽，一眼可见）。
+
+### 三、验证
+
+- 单测：`core-translate` 全绿（`PaddleOcrBlockMergerTest` 27 项，含新增 4 条：
+  多行带行框 / 同行并集 / 单行块自框 / 无四边形保持老路径；
+  `TextLayoutMetricsDedupeTest` 6 项）；`app` 48 个测试类全绿；JS **293/293**。
+- 真机（`emulator-5554`，Paddle，同一页同一气泡）：
+  - 日志 `MTSEAM id=s0 src=4 boxes=4`（改前 `boxes=-1`）；
+  - DOM：该气泡 **27.3px**（改前 29.4）、`--mt-line-height = 1.22`（改前 1.25 默认）；
+    上方 3 行泡 26.1px / 1.21；
+  - 截图：4 行对 4 行、行距与原文一致，行尾不再露韩文残字
+    （对照图 `.verify/paddle_compare_final.png`）。
+- 已知限制：远程 OCR（无四边形）不补行框；单行块行框会参与「墨迹收紧」，
+  理论上可能削掉字缘几像素（真机抽查未见残字）。
+
+## 96. 用户 2026-11-21 第十一轮：倾斜文字被拍平（接缝 / 斜置面板）—— 用 ML Kit 四角点 + 透视变换
+
+### 一、定位
+
+- 用户截图：游戏系统面板上的 3 行韩文（倾斜、带透视）→ 译文水平排，
+  「没有倾斜度，也没有透视形变」。
+- 根因是**数据层**，不是渲染层：
+  - 渲染层早就支持 `rotation_deg` / `polygon`（接缝带也透传 `rotation_deg`），
+    但 ML Kit 路径的 `rotationDeg` 恒为 0、`polygon` 恒为 null；
+  - ML Kit 的 `Text.Line.cornerPoints`（逐行四边形）一直没被读取 ——
+    检测器只取了轴对齐 `boundingBox`（`TextTiltEstimator` 的注释「ML Kit 只返回
+    轴对齐矩形」即由此而来，实际 v2 API 有 cornerPoints）；
+  - 墨迹兜底（最小外接矩形）对**多行块**过不了各向异性闸（真机 3 行块 728×429、
+    长宽比 1.7 < 2.0）；逐行框「行高~行宽」回归实测是噪声（同一气泡 10.1°/-2.2°），
+    已放弃（本轮先做过、验证后撤掉）。
+
+### 二、实现
+
+- `MlKitLocalTextDetector`：
+  - 读 `line.cornerPoints`（顺序 TL/TR/BR/BL），拼块四边形 = 最上行上边 +
+    最下行下边（透视下上下边不平行，四边形能同时表达倾斜与透视）；
+  - 只在 |倾角| ≥ 2° 时带出（正常横排保持轴对齐老路径）；
+  - 同一套缩放/偏移换算回原图坐标；分块/同行归并/接缝拆分重建子块时置 null
+    （源四边形不再成立）；
+  - 新增日志 `mlkit_quads blocks=.. quads=..`（诊断「识别器没给四边形」还是
+    「下游丢了」）。
+- `mt-overlay-renderer.js`：
+  - `perspectiveTransformForNode`：有四边形且**确实非仿射**（上下边角度差 >0.5°
+    或长度差 >2%）时，把「文字框四角 → 四边形四角」的齐次映射拼成 CSS `matrix3d`；
+  - 纯旋转/纯缩放仍走原来的 `rotate()`（老路径稳定，既有单测不变）；
+  - 放宽过（`__mtFitLayout`）的节点跳过矩阵（四边形只对原始框成立），回退 rotate；
+  - 纯函数出口 `_quadHomographyMatrix` / `_orderQuadCorners` 供验收测试。
+- 验收：JS **293/293**（新增 §17：旋转单应、梯形单应、角点排序、退化保护）。
+
+### 三、真机验证
+
+- 面板气泡节点实测：`rotationDeg=7.506`、`--mt-base-transform =
+  translate(-50%, -50%) rotate(7.51deg)`，polygon 已下发（64.88/7.44/10.97/68.42）。
+- 已知限制：ML Kit 对**部分块/部分抓取**不给 cornerPoints（实测一页 5 块里 1 块有）；
+  没给时仍水平。PaddleOCR 稳定给四边形，可作为该内容的替代引擎。
+
+### 四、第二轮：透视形变（用户「现在是斜了，但是没有透视形变」）
+
+- 现象：块四边形来自 ML Kit 逐行 cornerPoints 合并，几何上是**平行四边形**
+  （同一旋转）→ 上下边平行等长 → 渲染层透视闸判「仿射」→ 只 rotate。
+  但面板原文是透视的：首行 ~12°、末行 ~3°。
+- 修复：
+  - `TextQuadGeometry.mergeLineQuads` / `orderCorners`（纯几何、JVM 单测）：
+    **逐行**墨迹最小外接矩形 → 首行上边 + 末行下边拼梯形；
+  - `WebtoonImageTranslator.estimateLineTiltQuadPx`：逐行调用
+    `TextTiltEstimator.estimateRectFromBitmap(..., minAbsDeg = 0f)` ——
+    最平的底行可能只有 2~3°，默认闸（≥3°）会让整块梯形拼不出来（真机实锤）；
+  - 无角点四边形时补 `skew` 倾角（墨迹行投影，`TextSkewEstimator`，置信闸对比 0°）；
+  - `SceneBubble.textPolygon` / JSON `text_polygon`：梯形**只给译文**做透视变形；
+    遮罩/擦字仍用字形框（梯形会切掉更长中间行的两端 → 露出原文）；
+  - 渲染层：`mtTiltPolygon` 优先取 `text_polygon`；透视闸（上下边角度差 >0.5°
+    或长度差 >2%）通过 → `matrix3d` 齐次映射；放宽过的节点回退 rotate。
+- 真机验证：面板接缝气泡 `poly=yes`、
+  `--mt-base-transform = translate(-50%,-50%) matrix3d(0.840571, ...)`；
+  截图里 4 行译文随面板逐行收敛（上斜下平），与原文透视一致。
+- 验收：JS **293/293**、core-translate 单测全绿（新增 `TextQuadGeometryMergeTest`、
+  `TextSkewEstimatorTest`）。
+
+### 五、第三轮：修正「鱼眼」形变（用户「感觉是鱼眼透视，不是长方体的透视」）
+
+- 现象：透视生效后文字被横向吸进去，像鱼眼，而不是长方体倾斜。
+- 根因：梯形的上下边取的是**首行/末行的墨迹宽度**。居中排版的行长短不一
+  （面板：首行 8 字、末行 14 字），上下边长度差 27% → 齐次变换把上半截横向挤压。
+  长方体透视只改变**行方向**，不改变块宽。
+- 修复：`TextQuadGeometry.mergeLineQuads` 改为「上下边**同一宽度**（块内最宽行），
+  只取首/末行的**角度**表达透视」。真机复验：该四边形上下边均 ≈230px（框宽 234），
+  矩阵近似仿射（透视项 ~0.001），文字呈长方体倾斜（截图见 `.verify/panel-perspective.png`）。
+
+### 六、第四轮：末行倾角被「墨迹最小外接矩形」压平（用户「最下面这一行明显和原图的倾斜度不一样」）
+
+- 现象：透视形状对了，但**末行几乎水平**（渲染 ~2°），原图末行明显右下倾斜（实测 ~7.3°）。
+- 根因：逐行四边形用**墨迹最小外接矩形**取角度，而末行带 `(0/1)` 这类**高字形**
+  （括号比汉字高）——矩形为了包住高字形，会把长边「压平」：同一行真实 7.3°，矩形给 2.2°。
+  首行没有高字形，所以首行 12° 反而接近真值（原图 11.8°）。
+- 修复：逐行**角度改用行投影**（`TextSkewEstimator`，对字形形状不敏感），
+  最小外接矩形只提供**中心/长宽**；两者差 >10° 时退回矩形角度。
+  实测原图三行：11.8° / ~8° / 7.25°；渲染后四边形的上/下边 = **11.5° / 7.5°**，
+  与原文一致（对照图 `.verify/compare_panel.png`）。
+
+## 95. 用户 2026-11-20/21 第十轮：「行数和字号都尽量还原原文」—— 放宽守行数升级为主决策
+
+### 〇、同日追修：跨页气泡「重影」（用户：「有好多重影」）
+
+- 现场（实机 DOM 实测）：接缝带 `mt84|mt85` 与单图场景 `mt85` 同时画着
+  「是因为不被当人看…」；`mt80|mt81` 与 `mt81` 同时画着「出去外面走了一趟…」。
+  `suppressedHalves` 里只有 **own 侧**（mt84/mt80）—— next 侧那半块从未被摘。
+- 根因：宿主 `seamSuppress` 是一次性登记（`seamSuppress.remove`，见
+  `suppressSeamHalves`），next 侧那半要等它自己的场景再贴时摘；而场景重贴
+  （滚动回看触发「原文 → 译文」、阅读器换 blob 重建 `<img>`）会把半块画回来，
+  登记已消费 → 接缝层与半块同时存在 = 重影。旧防线 `rebindSuppressedNodes`
+  只在登记还在时生效。
+- 修复：
+  - `BrowserSceneBuilder.buildSeamSceneJson` 增加 `own_bubble_ids` /
+    `next_bubble_ids`（`EmbeddedBrowserScreen.dispatchSeamScene` 传
+    `seam.ownBubbleIds` / `seam.nextBubbleIds`）；
+  - `mt-overlay-renderer.js` 新增 `seamHalfSuppress` 登记表：接缝上屏/复用即登记；
+    每次 `applyScene` 重贴后按存活接缝再摘一遍（`suppressTrackedHalves`，日志
+    `MTSEAM re-suppress image=… removed=…`）；接缝 invalidate 期间不摘（两半已贴回），
+    恢复可见时再摘；`dropSeam` 注销登记并贴回两半。
+- 验收：JS 287/287（新增 §14.1：接缝上屏即摘两半 → 强制重建 next 场景后半块
+  仍被摘 → 接缝失效后两半回来）；真机来回滚动复测重复译文数 **0**。
+
+### 一、定位（模拟器 logcat 14:53 现场）
+
+- 用户截图：韩文 3 行泡 `어르신을/뵈러 가볼까?/허니.` → 中文渲成 4 行
+  `要不要去/看看老人/家？/Honey。`（断行把「老人家」拆坏）。
+- 日志证据（同一页两条表现）：
+  - `MTFIT linefit bubble=s0:text src=3 looseLines=4 loose=28.9 strict=24.3 chosen=28.9`
+    + `MTFITSIZE orig=53 fit=28.9 ratio=0.54` —— 行数守卫的 0.90 闸把 loose
+    （4 行、字号只剩 54%）放行，行数/字号两头都没还原；
+  - `MTFITSIZE bubble=b1:text orig=24.6 fit=20 ratio=0.81 box=106x85 lines=3`
+    —— 行数对了但字号被窄框压到 81%（守卫只在「行数超了」时才介入，
+    「行数对、字被压小」根本没被管）。
+- `ink_tilt` 证实 b1 的排版框已被宿主扩到气泡内壁（`fit=375x302` vs
+  `mask=330x265`），但渲染层从未用这块余量 —— 拟合始终在字形框宽度上做。
+
+### 二、实现（mt-overlay-renderer.js，DOM 渲染链路）
+
+- `fitBubbleFontSize` 新增第 5 参 `maxBubbleWidthPx`（气泡框宽度上限，由两个
+  调用点按 `图片显示宽 × max_fit_width_percent/100` 换算传入）。
+- **有上限的对话泡：主决策挪进 [字形框, 气泡框] 区间**（探针同引擎度量）：
+  1. loose 参考系 = 气泡框上「放开行数」能拿到的字号（`fitsOverflowAt`）；
+  2. strict = 气泡框上「守住原文行数」能拿到的字号（`fitsLinesAt`，上限仍是
+     原字号 `startSize`）；
+  3. strict ≥ loose × 0.90（`keepStrictLineCount` 同闸）才守行数；选中字号后再
+     二分出**最小**宽度（`smallestWidthFor`：放得下就一个像素不放宽，放宽不超
+     气泡框；先验「全宽放不放得下」防右端点边界漏判）。
+  - 效果：行数、字号同时还原 —— 字号不再为「装进窄框」提前缩水（b1 类），
+    也不再「多一行换字号」（s0 类）；放宽按需、最小、不超气泡框（用户口径）。
+- 无上限（旁白 bg=none / 老宿主）：字形框内旧 strict vs loose 口径不变
+  （旁白 = 缩字号优先，用户 2026-11-21 确认「还没遇到这种问题」）。
+- 字号拟合缓存值改为 `{size, width}`：场景重建换新节点后由
+  `applyWidenedLayoutWidth` 把放宽宽度补回（否则行数回弹）。
+- `MTFIT linefit` 日志新增 `widen=当前宽/原宽 cap=上限` 字段，下一份 logcat
+  直接回答「放宽有没有触发、放宽到多少」。
+- 接缝带气泡（s0）不动：其排版框本身就是宿主扩过的容器框（无独立上限可放）。
+
+### 三、真机复验追修（安装后日志：决策=3 行/22.8px，屏幕仍 4 行）
+
+- **① 均衡重排按 canvas 行数写死硬断行**：探针在 120.83px 上判 3 行，canvas
+  `measureText` 量「要不要去看」= 114.0px > 内容宽 113.98px → 判 4 行，
+  `rebalanceTextNode` 按 4 行写 `\n` 硬断行，宽度放宽被硬断行抵消。
+  修：fit 把探针实测行数记到 `node.__mtFitLines`（并入字体缓存），重排传入
+  `expectedLines`；不一致时**不写硬断行**、把内容还原成原文交给 DOM 自然折行，
+  打 `MTBREAK keep-dom-lines canvasLines=.. probeLines=..` 诊断。
+- **② 放宽宽度按百分比回写丢亚像素**：探针 120.83px 判 3 行，回写
+  `29.368% × 411.3 = 120.79px` → 内容宽比 114.0px 少 0.05px，浏览器又折回 4 行。
+  修：`smallestWidthFor` 落地统一加 0.6px（`WIDEN_APPLY_SLACK_PX`，仍 ≤ 气泡框）；
+  原框宽就能装下时直接返回原框宽（放得下不放宽）。
+- **真机 DOM 实测（注入同几何场景）**：`styleW 29.514% / fontSize 22.8px /
+  __mtFitLines 3 / contentH 98px`，内容断行
+  `要不要去看⏎看老人家？⏎Honey。` —— 行数=原文 3 行、字号=原文 24.6 的 93%、
+  宽度从 107px 最小放宽到 121.4px（气泡框上限 121.8px）。
+
+### 四、验证
+
+- JS 验收 280/280（§7.5 五组放宽策略 + §7.6 canvas/探针行数分歧回归）。
+- 构建 + `install -r` + 启动 app；真机 DOM 复验见上（见 HumanTODO 第十轮）。
+
 ## 94. 用户 2026-11-19 第九轮：「정화.→净化。」字号缩水一半 —— halt 测宽修正 + bg=none 横向裕量
 
 ### 一、定位（用户截图 + 14:07 日志）
@@ -5462,3 +5824,270 @@ bubble_first_result_stats regions=0 assignments=5 final=5   ← 气泡区域检�
 
 - 三模块单测全绿 + JS 验收 251/251；assembleDebug + install -r 装模拟器并启动。
 - 真机复测项见 HumanTODO.md 第五轮。
+
+## 省略号/标点框选/接缝四行三修（2026-11-23 第六轮，真机复现取证）
+
+用户三张截图：①「哇」只显示一半、省略号未合并；②「……？」框选区域没包含标点、
+字迹过小；③接缝应四行被并成三行、盖板面积不对。
+
+### ① 省略号被折行劈开（真机 `哇……这`）
+
+真机 DOM 实证（`.verify/expr-*.js` + CDP，`emulator-5556`）：
+`哇…⁠…这`（WJ 在）在 63.55px 宽、27.4px 字号下排成「哇…｜…这」——
+**行尾甩两个点、行首再挂两个点**。`…` 实测 19.39px（0.7em，Source Han），
+`哇……`=66.18 → 63.55px 框（内容 55.3）放不下，于是断在两个 `…` 之间。
+
+两处根因，缺一不可：
+1. `smallestWidthFor` 的判据只有「行数 ≤ 原文行数」，**最小的那一档正好断在省略号中间**；
+   真正干净的宽度（再宽 11px 让「哇……」整串上第一行）永远走不到。
+2. `WORD JOINER` 在真机 WebView 里**挡不住**这个换行（UAX#14 的 WJ 在 CJK 标点边界失效）。
+
+修法（不再靠「猜断点」）：`writeBubbleContent` 把每一串连续省略号包成
+`<span style="white-space:nowrap">`，内容层与**测量探针**都走同一个写入器。
+nowrap 之后浏览器在任何宽度下都不会拆开这一串，「整串放不下」以
+`scrollWidth > clientWidth` 的形式被 `fitsLinesAt` 的横向闸拦下 —— 宽度二分
+自然往「整串放得下」的一档走。真机结果：`box 39→80`、`font 27.4→24.2`、
+2 行、`哇……` / `这`，不再劈开。
+（WJ 保留：零宽、无副作用，仍是文本层标记；`probeSplitsEllipsis` 降级为回归哨兵。）
+
+### ② 标点碎片合并（Kotlin）
+
+`OcrBlockMergeRules.shouldMerge` 的间距闸原来用 `avgLineHeight`，纯标点碎片的框只有
+正文五六成高 → 上限被压到 0.6×正文行高 → 正常挂在段末下方一行的 `……?` 必被 GAP 拒。
+新增 `PUNCT_FRAGMENT_GAP_MAX_RATIO = 1.5`，碎片对改用 `max(两块行高)` 作分母；
+`BubbleFirstRegionPlanner.shouldMergeBlocksInBubbleRegion` 的碎片专用通道同步
+（`TextLineGeometry.maxLineHeight`）。新增 3 条用例（贴合/过远/两条尾巴不并）。
+
+⚠️ 本轮真机取证发现**更上游的限制**：这一页 ML Kit 只回 1 个块
+（`mlkit_quads blocks=1 [내 작고 소중한⏎텃  lines=2]`），末尾那行 `...?`
+**压根没被识别**，块文本里也没有 → 框自然不含它、`srcLines=2`、字号被压到 13.5px
+（0.53×）。`와…/이건…` 同理：ML Kit 读成 `와.` / `이건`，原文省略号留在框外。
+这一类「OCR 没看见」的残留，合并判据改不动，已记入 HumanTODO 观察项。
+新增常驻诊断 `punct_fragment`（块数 ≤ 24 时整份打块文本+坐标+最终气泡），
+下一份日志能一句话回答「碎片到底有没有单独成块」。
+
+### ③ 接缝四行还原（真机已验）
+
+`tightenNarrationLines` → `restoreSourceLineCount`：原来只对 `mt-bg-none`（旁白）生效，
+接缝带是 `bg_type=solid` → 对话泡永远只走自然折行，4 行被并成 3 行。现在实底气泡也走
+行数还原，并新增**实底高度闸**（`scrollHeight > boxH + leadingSlack + 1` 就回滚）。
+真机日志 `MTNARROW bubble=s0:text srcLines=4 wasLines=3 rendered=4`，
+截图 4 行「小番茄、玉米 / 和豌豆都去哪 / 儿了，怎么变 / 成亚马逊了。」全在气泡内。
+
+「盖板面积不正确」这一条本轮**未复现**：对照隐藏覆盖层的原图，白泡外那块深灰矩形
+是原作本身的明暗分界（`와` 那张同样存在），不是盖板；接缝盖板=字形框+3px 未变。
+
+### ④ 补修：「到底是什么？」被排成 3 行（用户当天追问）
+
+用户复测后指出：`대체 뭐지?` → `到底是什么？` 变成三行了，本来应该是两行。
+
+真机数据（`MTFIT linefit bubble=b1`）：框 72px、放宽上限 `cap=85`（20.54%）、字号 25.8、
+`widen=0`、`fitLines=3`、DOM `到底⏎是什⏎么？`。
+
+算术一遍就清楚了：两行最宽的那行是 `到底是`=3×25.8=77.4，加两侧 `0.15em` 内边距需要
+**85.1px**，而放宽上限只有 84.4px —— **差 0.7px**。
+
+根因不在算术，在失败处理：`smallestWidthFor(25.8, 守行数)` 在 cap 上判定失败 →
+返回 0 → 调用方 `|| fitWidth` **把「放宽」整个丢掉**，退回 72px；字号保住了，行数崩了。
+（`capStrictSize` 是 `roundSize` 之后的 25.8，比二分出来的 ref 大零点几，在 cap 上
+刚好从「放得下」翻成「放不下」—— 这类 0.1px 级翻转以前一直没有兜底。）
+
+修法：`smallestWidthFor` 返回 0 且本来要守行数时，改为**放宽到上限 + 在该宽度上重新
+二分「守得住原文行数」的字号**，落地前实测行数，超了按 0.5px 继续收（≤8 步）。
+差零点几像素时，用 0.1~0.4px 的字号换回一整行，比少一行划算。日志新增 `shrink=1`。
+
+真机结果：`chosen=25.7 widen=85/72 shrink=1`，DOM `到底是⏎什么？` 两行、整块在泡内。
+复现台新增 `daitai`/`daitai2`（后者把 cap 再压低 2px，专门逼出 shrink 分支）。
+
+### 验证
+
+- `node app/src/test/js/mt-overlay-acceptance.test.js` → `ALL_OK 324/324`
+- `./gradlew :core-translate:testDebugUnitTest :app:testDebugUnitTest --rerun-tasks` → BUILD SUCCESSFUL
+- 复现台 `.verify/fit-harness`（真实渲染器 + headless Chromium，新增 `wa3` 多省略号用例）：
+  `wa` → `哇……`/`这` split=false；`wa3` → `哇………`/`这` split=false；
+  `garden` 3 行 `事……？` 完整；`tomato` 4 行。
+- 装机复测：`emulator-5556`，日志 `MTFIT linefit … widen=64/39`、`MTNARROW … rendered=4`。
+
+### ⑤ 回退：盖板「下沿兜底」两版全撤，改修坐标钳制（用户：「可以直接回退吗」）
+
+用户看到小番茄接缝泡第 4 行仍露原文后要求回退。查 git：`buildSeamBubble` 里那两版兜底
+（v1 扩到排版框下沿 / v2 扩到「字形框下沿 + 8px」）都是**未提交**的本轮改动，
+HEAD 的原版只有一句 `coverBox = SeamBandGeometry.percentBox(entry.coverBox, band)`。
+
+按用户要求撤掉 v1+v2，连带 `SEAM_COVER_MASK_PAD_PX`、`SeamBandGeometry.extendCoverToLayout`
+及其两条单测（HEAD 里本来就没有）。
+
+但只退回代码不够 —— v2 静默失效只是**露出一半**：
+
+- `entry.coverBox` 来自 `geometry.coverBoxPercent`，而它由 `stitchedRectPxToSource` 换算；
+- 本泡整个落在拼接图**底条**里（本图 1280 高、顶条 256、字形框 1579~1938 → 原图 y=103.4%）；
+- 该函数把 y 钳在 0..100 → 换算回来盖板整体**上移 3.4% 图高 = 43px**；
+- 前 3 行还盖得住，末行 `아마존이 있는 거야.` 只被盖到上沿 → 译文最后一行下面露半截原文。
+
+修法（两处，都只影响「本来就越界」的气泡）：
+
+- `stitchedRectPxToSource` 的 `allowOverflowY` 上界从 100 → 200（下界本来就允许 -100）；
+- `resolveFinalBubbles` 的 `maskRectPercent` 传入 `allowOverflowY = true`。
+
+渲染层 `normalizeFillBox` 只在 `stitch_overflow === true`（接缝带）时用真值，普通气泡
+仍钳 0..100 → **普通场景行为零变化**，只有接缝带拿到正确位置。
+
+真机复测（emulator-5556，同一页）：
+
+| | 修复前 | 修复后 |
+|---|---|---|
+| 盖板 yPercent | 14.59% | **21.27%** |
+| 盖板 hPercent | 58.3% | 58.3% |
+| 盖板 wPercent | 70.15% | 70.15% |
+
+下移 6.68% × 644px(带高) = **43px**，与算术一致；宽高完全没变 → 不是「多扩一块」，
+而是位置回到字形框上。截图第 4 行 `成亚马逊了。` 无任何叠字/切痕。
+
+单测：`BrowserSceneBuilderTest` 新增两条（越界 y 保持 103.36 / 不带开关仍钳 100），
+`:app:testDebugUnitTest` 41 例全绿。
+
+## ⑦ 接缝译文只排一行 + 「红框有标点、OCR 没有、译文却有」的真相（2026-11-23）
+
+### A. 接缝泡 3 行原文 → 译文只有 1 行
+
+用户原话：「这里为什么译文只有一行啊。是不是对接缝处的文字的行数处理没处理好」。
+
+现场：图缝上原文 `모든 것이 / 바다에 / 잠겨 있으니..` = 3 行，译文 `一切都沉没在海里`
+= 8 字。8 个字在内容宽 273px、字号 21.6px 下**一行排得下**（173px），自然折行就是 1 行。
+
+根因是行数还原函数的入口闸门，不是接缝专属逻辑：
+`restoreSourceLineCount` 要求 `字元数 >= 行数 × 3`（3 行 = 9），8 < 9 → 直接返回。
+这个 ×3 当时是为了挡「硬凑行数排出孤字」，但孤字**真正由 `narrationLinesAreReadable`
+（每行 < 2 字即否决）兜着**，×3 只是把 8 字 / 3 行这种正常形状（3 / 3 / 2）一起误杀。
+
+修法：闸门 `× 3` → `× 2`（= 可读性下限本身，低于它必然有一行 ≤ 1 字）。字号、框宽不动。
+
+复现台：`.verify/seam-line-count-repro.js`（同一份现场数据跑接缝场景 API）。
+验收：`mt-overlay-acceptance.test.js` 新增 §12.1b 四条（3 行还原 / 每行 ≥ 2 字 /
+宽度字号不动 / 太短的译文仍保持自然折行），全套 `ALL_OK 328/328`。
+
+> 顺带查清：`rebalanceTextNode` 里 `stitchOverflow === "true"` 的排除**不是**本 bug 的原因
+> （它只做「行数不变换断点」，而行数本来是 1）。没有改它。
+
+### B. 红框包含 `…?`、OCR 文本没有、译文却有
+
+用户截图问：「那个红框是有包含……？的。但是 OCR 识别是没有的。但是译文是有的。是哪里有问题吗」。
+
+三件事，各有各的来源，没有一件是矛盾：
+
+1. **红框 = 内容框 = 从像素量的墨迹框**（`Bubble.contentX/Y/W/H`，历史快照里
+   `CONTENT_COLOR = 0xFFEF4444`，注释写明「与渲染盖板/擦字用的是同一个框」）。
+   像素上那几个点确实有墨 → 框得到。
+2. **OCR 文本 = ML Kit 认出来的字符**。纯标点、笔画细、字号小 → ML Kit 常常
+   「给不出这一行的字」，甚至整行不给行框。句子缓存里的原文可以作证：
+   `내 작고 소중한 텃밭에 무슨 일이`（**没有 `…?`**）。
+3. **译文里的 `……？` 是翻译模型自己补的**。喂进去的原文停在「무슨 일이」（话没说完），
+   模型按语境收尾成 `我那小小珍贵的菜园到底出了什么事……？`。所以「译文有」不等于
+   「OCR 有」—— 那两个省略号根本不来自 OCR。
+
+真正的后果只有一个，就是之前一直在追的现象：**遮罩按逐行框并集画**，OCR 没给那行 →
+那行擦不掉 → 原文标点露在译文下面（上一张截图「省略号被甩到下一行」其实是这个）。
+
+### C. 遮罩补齐为什么一直没生效（本次抓到的真因）
+
+`expandMaskWithBlockInk` 的准入判据原来是「块框**严格包住**行框并集」。真机日志
+（35 条 MTMASK 里 **30 条** `skip=nocover`）证明这个判据是错的：
+
+```
+line=467,1321,778,1582  block=467,1320,809,1582   ← 右侧多 31px = 漏认的标点，最该补
+line=330,1065,834,1419  block=313,1045,834,1403   ← 块框上/左更大，下/右反而小 16px
+line=368,693,904,726    block=368,687,904,724     ← 只差 2px，整条被判死
+```
+
+块框是 ML Kit 的块外框、行框并集是逐行框的并，某一侧差几像素是常态。改成
+**重叠面积占比 ≥ 75%**（`sameTextBlock`，`BLOCK_INK_MIN_OVERLAP`），单测
+`SameTextBlockTest` 用上面三组真机坐标 + 两个反例钉住（6 例全绿）。
+
+真机复测（emulator-5556，同一页，新包）：本轮 **0 条 `skip=nocover`**，原来被跳过的三条
+全部走 `grow`，其中一条右缘 912 → **918（+6px）**，正是行尾漏认的点。
+
+### 遗留
+
+- OCR 漏认「纯标点行」本身没有修：那行不会进译文/缓存。当前只在**视觉上**把它擦干净。
+  真要补字，得在 OCR 后处理里按块框把「有墨无字」的行并进文本 —— 会改缓存 key，
+  需要单独一轮评估。
+
+---
+
+## ⑦ 遮罩不按比例外扩：只给几个像素（2026-11-23 第三轮）
+
+用户看完上一条修复后的真机结果，连着两句：
+
+- 「现在这个框太大了。需要收紧一点。这个字号好像也有点大了」
+  → 随即自我修正：「我觉得宽度放宽没有问题。用宽度换行数没有问题。**问题是高度**。」
+- 「下面那个问号被遮住了一半。」
+- 最后直接给出方案：「**这个遮罩应该不按比例外扩。外扩只要几个像素就行了。**」
+
+### 病根：按边长 25% 给额度 = 必然切在字里
+
+上一轮 `expandMaskWithBlockInk` 每侧额度是 `边长 × 0.25`。2 行小气泡高约 166px →
+额度 **41px**，而漏认的 `…?` 就在行框下方 93px 处。于是遮罩向下伸 41px 才停 ——
+正好停在问号钩子的中间：**钩子上半截被擦掉，下半截和下面的点留在外面**。
+高倍截图对比（修复前 vs 修复后）是同一个小问号，前者只剩一撇斜杠。
+
+盖板边缘落在字形内部只有两种正当结局：整块盖住，或者一点都不盖。
+按比例外扩**必然**产出「切一半」—— 因为「按比例」和「字有多大」没有关系。
+
+### 修法（两条一起才成立）
+
+1. 额度改成**绝对像素** `BLOCK_INK_GROW_PX = 5f`（不再乘边长）。5px 只够吃掉收笔/
+   抗锯齿这类浅像素；**任何字形都比它高**，所以边缘不可能落进字里。
+2. 保留「能完整盖住才扩、盖不住这一侧一点都不动」的逐侧判定。配合 5px 额度后，
+   一整行漏认的标点（65 / 93 / 159px）永远过不了闸 → 整块留在盖板外。
+
+逻辑抽成纯函数 `WebtoonImageTranslator.growMaskSides(line, ink, capPx)`，单测
+`GrowMaskSidesTest` 7 例（补满 3px / 标点整块在外不扩 / 刚好等于额度 / 超 1px 不动 /
+墨迹在框内不动 / 四侧独立 / 亚像素抖动不触发），全绿。
+
+### 真机复测（emulator-5556，同一页，同一气泡）
+
+```
+line=266,881,700,1047  ink=267,882,698,1140  need=-1/-1/-2/93  cap=5  →  未扩
+line=468,238,591,423   ink=469,237,656,428   need=-1/1/65/5    cap=5  →  右侧不扩、下沿 +5
+```
+
+高倍截图：`…?` 现在是**完整的**（三个点 + 问号钩子 + 问号下点），没有任何水平切边。
+代价是原文标点整块露在译文下面 —— 这正是用户要的（「没看到的不用盖住」）。
+
+### 未做 / 待观察
+
+- 字号仍是 25.3px（用户先说「有点大」、随后把问题收敛到高度）。本轮只动高度，
+  字号没动；如果下一轮仍觉得大，那是 `fontHeightPercent` 口径的事，不在遮罩这一层。
+- `cap=5` 让「行尾漏认的点相差 6px」那种边界情况退回不扩（宁可露全，不许切半）。
+
+回归：`./gradlew :app:testDebugUnitTest --rerun-tasks` → **490 例 0 失败**；
+JS 验收 `node app/src/test/js/mt-overlay-acceptance.test.js` → **ALL_OK 328/328**。
+
+---
+
+## ⑧ 排版框解耦尝试 —— 已撤回（2026-11-23 第四轮）
+
+用户「这次的字号小了…行间距它没有了」之后，我判断根因是**排版框直接拿 maskRect**：
+遮罩从「25% 外扩」收紧成「±≤5px」后，2 行气泡框高 207→166（拼接像素），渲染层高度预算
+跟着掉，真机 `MTFITSIZE orig=25.3 fit=16.7 ratio=0.66 box=139x53`（前一天 `box=139x67 ratio=1`）。
+行距按字号倍数算，字号一小行距同时消失 —— 两个现象一个根因，这个判断成立。
+
+修法是新增 `typesetRect` = 行框并集上下各补
+`(行数 × 原文行距 × 字高 × 1.08 − 墨迹框高) / 2`，并把它同时给
+`resolveLayoutFitRect(glyphRect=…)` 和 `boxPercent`。数值上 208 vs 旧值 207，几乎重合
+（旧的外扩其实一直在替排版框兜底）。
+
+**结果被用户否掉**：字号是回去了，但窄气泡断行崩了 —— 「哇……这」被拆成
+`哇。/ ……。/ 这` 三行，用户「这个上面的会话好像有问题了」→「还是撤回到上次的那个修改吧」。
+
+已回滚（`typesetRect` / `boxPercent` / `RENDERER_FONT_ORIGINAL_SCALE` 三处全删），
+app 单测 490 例 0 失败，包已装回。**不要原样重试**：把高度预算单独调大的同时没有解决
+宽度，字号一变宽高比就失衡，窄气泡（框宽 39px 级）立刻碎成多行。
+
+### 真正的下一步（未做）
+
+- 「哇……这」这个气泡是真问题，但不是遮罩造成的：回滚前那版日志就是
+  `looseLines=3 loose=24.2 widen=80/39 cap=80`，三行是它自己的断点选出来的。
+  要看的是 `rebalanceTextNode` / 行数守卫为什么允许 `……` 单独占一行（孤标点行）。
+- 字号若仍被嫌小，得先解决「高度够但宽度不够」这对矛盾（宽度上限 `maxFitWidthPercent`
+  只有气泡框宽度），否则加高度只会换来越来越碎的断行。

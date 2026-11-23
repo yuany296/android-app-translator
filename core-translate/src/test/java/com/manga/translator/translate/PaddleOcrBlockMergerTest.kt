@@ -1,5 +1,6 @@
 package com.manga.translator.translate
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -162,6 +163,7 @@ class PaddleOcrBlockMergerTest {
     fun mergedGroupDropsPolygonToAvoidWrongTilt() {
         // 多框合并出来的段落只在**倾角一致**时才保留四边形（2026-10-14）；只要有一框角度不同，
         // 硬带其中一个框的倾角就会让遮罩歪掉 —— 这种情况必须丢掉四边形。
+        // （其中一框接近水平时仍走这条老路：单框闸先拒掉，根本进不了渐变分支。）
         val tilted = listOf(QuadPoint(0f, 10f), QuadPoint(100f, 20f), QuadPoint(100f, 70f), QuadPoint(0f, 60f))
         val flat = listOf(QuadPoint(0f, 90f), QuadPoint(100f, 90f), QuadPoint(100f, 150f), QuadPoint(0f, 150f))
         val blocks = listOf(
@@ -171,6 +173,31 @@ class PaddleOcrBlockMergerTest {
         val merged = PaddleOcrBlockMerger.mergeBlocks(blocks, 1080, 2400)
         assertEquals(1, merged.size)
         assertEquals(null, merged[0].polygon)
+    }
+
+    @Test
+    fun mergedGroupWithGradualTiltDropsPolygonPerspectiveReverted() {
+        // 2026-11-22 回退记录：当天上午试过「倾角渐变(8~14°)拼透视梯形」，当晚用户反馈
+        // 「好多地方都被误认为是有倾斜，图上又没有倾斜」——Paddle 对水平文字的检测框
+        // 自带 ±2~5° 噪声，两行的噪声差落进 8~14° 是常事，水平块因此拿到斜四边形。
+        // 回退后：spread > 8° 一律丢四边形（本例 11°/2.5° 差 8.5 → null）。
+        // 透视梯形只留给宿主的墨迹行带路径（投影角/基线角/3° 死区三道闸）。
+        val upper = tbQuad(0, " first ", 0f, 10f, 200f, 70f, angleDeg = 11f)
+        val lower = tbQuad(1, " second ", 0f, 92f, 200f, 152f, angleDeg = 2.5f)
+        val merged = PaddleOcrBlockMerger.mergeBlocks(listOf(upper, lower), 1080, 2400)
+        assertEquals(1, merged.size)
+        assertNull(merged[0].polygon)
+    }
+
+    @Test
+    fun mergedGroupWithConflictingTiltStillDropsPolygon() {
+        // 反向守卫不变：倾角差过大（横排一行 + 误并进来的 25° 斜排一行）
+        // 仍然丢四边形退回轴对齐。
+        val tilted = tbQuad(0, " first ", 0f, 10f, 200f, 70f, angleDeg = 25f)
+        val slight = tbQuad(1, " second ", 0f, 92f, 200f, 152f, angleDeg = 5f)
+        val merged = PaddleOcrBlockMerger.mergeBlocks(listOf(tilted, slight), 1080, 2400)
+        assertEquals(1, merged.size)
+        assertNull(merged[0].polygon)
     }
 
     private fun tb(id: Int, text: String, left: Float, top: Float, right: Float, bottom: Float): TextBlock {
@@ -315,6 +342,116 @@ class PaddleOcrBlockMergerTest {
         // 行高若真是 40，比值 0.44 < 0.65 → 不会合并。
         assertEquals(1, merged[0].lineCount)
         assertEquals(90f, TextLineGeometry.lineHeightPx(merged[0]), 0.01f)
+    }
+
+    // ------------------------------------------------------------------
+    // 逐行框随块带出（2026-11-21，用户「paddle 这个排版」）
+    //
+    // 在此之前只有 ML Kit 有 `lineBoxes`，Paddle 合并块只有 `lineCount`，下游拿
+    // 「块高 ÷ 行数」当字高 —— 那个高度含行距（`(2×行距 + 字高) ÷ 3`），于是译文
+    // 比原文大 1/4、整块顶到气泡上沿，行距也退回渲染层默认值。
+    //
+    // 口径：**同一行的多个碎片取并集**，自上而下；单行块 / 竖排不产出（老路径不变）。
+    // ------------------------------------------------------------------
+
+    @Test
+    fun mergedParagraphCarriesPerLineBoxes() {
+        val blocks = listOf(
+            tb(0, "뭔가에 확 꽂혀본 적", 100f, 100f, 600f, 150f),
+            tb(1, "있는가?", 300f, 165f, 520f, 215f)
+        )
+        val merged = PaddleOcrBlockMerger.mergeBlocks(blocks, 1080, 2400)
+        assertEquals(1, merged.size)
+        val boxes = merged[0].lineBoxes
+        assertNotNull("多行合并块必须带出逐行框", boxes)
+        assertEquals("两行 → 两个行框", 2, boxes!!.size)
+        assertArrayEquals("单碎片行 = 原框", floatArrayOf(100f, 100f, 600f, 150f), boxes[0], 0.01f)
+        assertArrayEquals("自上而下第二行", floatArrayOf(300f, 165f, 520f, 215f), boxes[1], 0.01f)
+        // 字号主口径换成行高中位数：不含行距（块高 115 ÷ 2 = 57.5 才是老口径）。
+        assertEquals(50f, TextLayoutMetrics.medianLineBoxDimPx(boxes, false), 0.01f)
+        // 行距 = 行框中心距 65 ÷ 行高 50 = 1.3（老路径没有这个值，只能用默认 1.25）。
+        assertEquals(1.3f, TextLayoutMetrics.lineSpacingRatio(boxes, false), 0.001f)
+    }
+
+    @Test
+    fun lineBoxUnionsFragmentsOnTheSameRow() {
+        // 同一行被拆成两个碎片（Paddle 常见）：行框取两者并集，不能算成两行。
+        val blocks = listOf(
+            tb(0, "그 느낌이", 100f, 100f, 300f, 150f),
+            tb(1, "훨씬", 320f, 100f, 420f, 150f),
+            tb(2, "덜하네.", 100f, 165f, 300f, 215f)
+        )
+        val merged = PaddleOcrBlockMerger.mergeBlocks(blocks, 1080, 2400)
+        assertEquals(1, merged.size)
+        assertEquals(2, merged[0].lineCount)
+        val boxes = merged[0].lineBoxes
+        assertNotNull(boxes)
+        assertEquals(2, boxes!!.size)
+        assertArrayEquals(
+            "同行两个碎片取并集",
+            floatArrayOf(100f, 100f, 420f, 150f),
+            boxes[0],
+            0.01f
+        )
+    }
+
+    @Test
+    fun singleLineFragmentGroupCarriesOneLineBox() {
+        // 单行块也要带一条行框（= 块框）：气泡常由多个单行块拼成，缺了它们整条气泡
+        // 就没有行框，下游退回「块框高 ÷ 行数」（含行距）。
+        val blocks = listOf(
+            tb(0, "뭔가에", 100f, 100f, 220f, 160f),
+            tb(1, "확", 240f, 100f, 300f, 160f),
+            tb(2, "꽂혀본", 320f, 100f, 460f, 160f)
+        )
+        val merged = PaddleOcrBlockMerger.mergeBlocks(blocks, 1080, 2400)
+        assertEquals(1, merged.size)
+        assertEquals(1, merged[0].lineCount)
+        val boxes = merged[0].lineBoxes
+        assertNotNull("单行合并块必须带一条行框", boxes)
+        assertEquals(1, boxes!!.size)
+        assertArrayEquals(
+            "同一行碎片的并集 = 整行框",
+            floatArrayOf(100f, 100f, 460f, 160f),
+            boxes[0],
+            0.01f
+        )
+    }
+
+    @Test
+    fun singleBlockWithQuadCarriesItsOwnLineBox() {
+        // 单个 quad（Paddle 最普遍的形态：一行一个框）→ 行框 = 自己的框。
+        val quad = listOf(QuadPoint(0f, 0f), QuadPoint(100f, 10f), QuadPoint(100f, 60f), QuadPoint(0f, 50f))
+        val merged = PaddleOcrBlockMerger.mergeBlocks(
+            listOf(tb(0, "한 줄", 0f, 0f, 100f, 60f).copy(polygon = quad)),
+            1080,
+            2400
+        )
+        assertEquals(1, merged.size)
+        assertEquals(1, merged[0].lineBoxes?.size)
+    }
+
+    @Test
+    fun singleBlockWithoutQuadKeepsLegacyPath() {
+        // 没有四边形（远程 OCR）→ 不补行框：块框偏松，补了反而把字号算大。
+        val merged = PaddleOcrBlockMerger.mergeBlocks(
+            listOf(tb(0, "한 줄", 0f, 0f, 100f, 60f)),
+            1080,
+            2400
+        )
+        assertEquals(1, merged.size)
+        assertNull("远程 OCR 无四边形时保持老路径", merged[0].lineBoxes)
+    }
+
+    @Test
+    fun mergedVerticalColumnsHaveNoLineBoxes() {
+        val blocks = listOf(
+            tb(0, "右列", 300f, 100f, 340f, 300f),
+            tb(1, "左列", 250f, 100f, 290f, 300f)
+        )
+        val merged = PaddleOcrBlockMerger.mergeBlocks(blocks, 1080, 2400)
+        assertEquals(1, merged.size)
+        assertNull("竖排由 lineCount=1 的老路径处理，不产出横排语义的行框", merged[0].lineBoxes)
     }
 
     // ------------------------------------------------------------------

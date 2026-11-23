@@ -21,7 +21,7 @@ object PaddleOcrBlockMerger {
         seamTopPx: Int = 0,
         seamBottomPx: Int = 0
     ): List<TextBlock> {
-        if (blocks.size <= 1) return blocks
+        if (blocks.size <= 1) return blocks.map { withSelfLineBox(it) }
         // 拼接图内部的切缝（2026-11-01）：段落合并不能跨缝，贴缝的半行单独成组，
         // 交给接缝配对。纯几何，不增加 OCR 次数。
         val seams = buildList {
@@ -305,13 +305,15 @@ object PaddleOcrBlockMerger {
         // 现在要求「组内确实构成并排的列」才按竖排拼接 —— 用排布关系（横向几乎不重叠、
         // 纵向高度重叠）判断，与语言无关：韩文竖排、日文竖排都会正确识别。
         val vertical = groupIsVerticalColumns(sorted)
+        // 行分组是**行数与逐行框的共同来源**（2026-11-21）：两者必须同源，否则下游
+        // 「块高 ÷ 行数」（字号兜底）与「行框中位数」（字号主口径）会互相矛盾。
+        val rows = if (vertical) emptyList() else groupByRows(sorted)
         // 行数随块带出（2026-10-03）：合并后的文本用空格连接、**没有换行符**，
         // 下游（planner / orchestrator）要算「行高 = 框高 ÷ 行数」就只能靠这个字段，
         // 否则行高会退化成整块高度 → 合并阈值放大数倍（两个独立气泡并成一句的真机事故）。
         // 竖排按 1 行处理，与 `BubbleFirstRegionPlanner` 的 `sourceLineCount = 1` 同口径。
-        val lineCount: Int
+        val lineCount = if (vertical) 1 else rows.size
         val text = if (vertical) {
-            lineCount = 1
             sorted.sortedWith(compareByDescending<TextBlock> { it.centerX() }.thenBy { it.top })
                 .joinToString("") { it.text.trim() }
         } else {
@@ -319,9 +321,7 @@ object PaddleOcrBlockMerger {
             // 之前用 \n 连接跨行会把换行符带进 originalText，导致译文也残留 \n
             // （如「超越……留下深刻印象\n以至于」），翻译与显示都很怪；
             // 译文排版交给渲染侧按气泡宽度自动换行。
-            val lines = groupByRows(sorted)
-            lineCount = lines.size
-            lines.joinToString(" ") { row ->
+            rows.joinToString(" ") { row ->
                 row.sortedBy { it.left }.joinToString(" ") { it.text.trim() }
             }
         }.trim()
@@ -338,7 +338,69 @@ object PaddleOcrBlockMerger {
             // 注意 `TextBlock` 没有 rotationDeg 字段：倾角由消费端从四边形本身算
             // （`TextQuadGeometry.rotationDeg`），所以这里只要把四边形留下就够了。
             polygon = mergedTiltQuad ?: group.singleOrNull()?.polygon,
-            lineCount = lineCount
+            lineCount = lineCount,
+            lineBoxes = rowLineBoxes(rows, imageWidth, imageHeight)
+        )
+    }
+
+    /**
+     * 合并组的**逐行框**（图片像素，`[left, top, right, bottom]`，自上而下）。
+     *
+     * ## 为什么 Paddle 也必须带出（2026-11-21，用户「paddle 这个排版」）
+     *
+     * 在此之前只有 ML Kit 有 `lineBoxes`（`Text.Line.boundingBox`），Paddle 合并块只有
+     * `lineCount` —— 下游只能用「块框高 ÷ 行数」当原文单行字高。可那个高度里**含行距**：
+     * 3 行块 `(2×行距 + 字高) ÷ 3`，行距越大偏得越多。真机实测的后果是译文比原文大
+     * 约 1/4（同一气泡原文字号 ~22px、译文 27.7px），整块变高顶到气泡上沿；行距测不到
+     * 也退回渲染层默认值，断行更没有「原文每行多宽」可用。
+     *
+     * 逐行框给出后，下游四件事同时回到与 ML Kit 同一口径：
+     * 1. 行高中位数 → 译文字号基线（不再含行距）；
+     * 2. 行框中心距 ÷ 行高 → `line_spacing_ratio`（原文行距）；
+     * 3. 行框宽比例 → 均衡断行（`source_line_widths`）；
+     * 4. 逐行倾角/透视（`estimateLineTiltQuadPx`）—— 合并块丢了四边形时仍有一条路。
+     *
+     * 口径与 ML Kit 的「逐行 boundingBox」一致：**同一行的多个碎片取并集**。
+     * 单行合并块也产出一条行框（= 块框，见 [withSelfLineBox]）—— 必须**每个**块都有行框：
+     * 气泡常常由多个单行块拼成（每行一个 quad），缺了它们就等于「气泡没有行框」，
+     * 下游又退回「块框高 ÷ 行数」（含行距 → 字号偏大 1/4~1/3，模拟器实测）。
+     *
+     * 竖排不产出（列方向由 `lineCount = 1` 的老路径处理）。
+     */
+    private fun rowLineBoxes(
+        rows: List<List<TextBlock>>,
+        imageWidth: Int,
+        imageHeight: Int
+    ): List<FloatArray>? {
+        if (rows.isEmpty()) return null
+        return rows.map { row ->
+            floatArrayOf(
+                row.minOf { it.left }.coerceIn(0f, imageWidth.toFloat()),
+                row.minOf { it.top }.coerceIn(0f, imageHeight.toFloat()),
+                row.maxOf { it.right }.coerceIn(0f, imageWidth.toFloat()),
+                row.maxOf { it.bottom }.coerceIn(0f, imageHeight.toFloat())
+            )
+        }
+    }
+
+    /**
+     * 单块（`blocks.size <= 1`）也补一条行框 = 自己的框（2026-11-21）。
+     *
+     * 为什么必须补：Paddle 常把**每一行**识别成一个独立 quad，气泡是「多个单行块」拼出来的；
+     * 如果只给多行合并块补行框，这类气泡（绝大多数）仍然拿不到行框，字号继续按
+     * 「块框 ÷ 行数」算 —— 行距被算进字高，译文比原文大 1/4~1/3。
+     *
+     * 三个条件（任一不满足就保持老路径，宁可不给也不要给错）：
+     * 1. 块自带四边形（Paddle 紧贴字形的检测框；远程 OCR 没有，块框偏松）；
+     * 2. 不是单列竖排（竖排的「行」是列，口径不同）；
+     * 3. 还没有行框（避免覆盖上游给的）。
+     */
+    private fun withSelfLineBox(block: TextBlock): TextBlock {
+        if (block.lineBoxes != null) return block
+        if (block.polygon == null) return block
+        if (TextLineGeometry.isVerticalColumn(block)) return block
+        return block.copy(
+            lineBoxes = listOf(floatArrayOf(block.left, block.top, block.right, block.bottom))
         )
     }
 
@@ -351,6 +413,13 @@ object PaddleOcrBlockMerger {
      * 原来只保留「单框」的四边形（`group.singleOrNull()?.polygon`，理由见 2026-09-29 的注释），
      * 于是 `polygon`/`rotationDeg` 双双为 null → 渲染层拿不到倾角，把 12° 斜排的标题按
      * **水平大块**画出来（盖板 = 整条接缝带 97.5% × 93.4%，横着盖住原图，用户截图就是这个）。
+     *
+     * ⚠️ 2026-11-22 **回退**了当天上午试过的「倾角渐变(8~14°)拼透视梯形」分支——
+     * 用户当晚反馈「好多地方都被误认为是有倾斜，图上又没有倾斜」：Paddle 对**水平文字**
+     * 的检测框自带 ±2~5° 角度噪声，两行的噪声差落进 8~14° 是常事，该分支让水平块
+     * 也拿到斜四边形。参考项目（BallonsTranslator / manga-image-translator）对倾斜一律
+     * **单角度 + 3° 死区**、不做逐行透视；透视梯形只留给宿主的墨迹行带路径
+     * （`estimateLineTiltQuadPx`，有块级投影角 + 基线角 + 3° 死区三道闸）。
      *
      * 反向的顾虑（原来保留单框口径的理由）依然成立：**倾角不一致**时（例如横排一行 +
      * 误并进来的斜排一行）不能拿其中一个框的角度歪掉整块 —— 这种情况返回 null，

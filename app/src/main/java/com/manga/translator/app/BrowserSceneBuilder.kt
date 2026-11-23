@@ -69,6 +69,14 @@ object BrowserSceneBuilder {
          * 有值时渲染层直接拿它裁剪遮罩，斜排原文不会残留水平补丁。
          */
         val polygon: List<Float>? = null,
+        /**
+         * **译文专用**的文字四边形（2026-11-21，扁平 8 个数，百分比）。
+         *
+         * 与 [polygon]（遮罩/擦字用）分开：译文做透视变形时用的是「首行上边 + 末行下边」
+         * 拼出的梯形，而 [polygon] 是覆盖字形的框 —— 中间行更长时梯形会切边，
+         * 拿它当遮罩会露出原文。渲染层只用它做文字倾斜/透视。缺省 = 用 [polygon]。
+         */
+        val textPolygon: List<Float>? = null,
         /** 文字倾角（度）。只有四边形缺失时渲染层才需要它。 */
         val rotationDeg: Float? = null,
         /** 实底容器范围（百分比 x,y,w,h）；solid 时填充范围 = x/y/w/h ∪ fill_box。 */
@@ -180,6 +188,10 @@ object BrowserSceneBuilder {
             append(",\"line_spacing_ratio\":").append(num(bubble.lineSpacingRatio))
         }
         append(",\"polygon\":").append(pointArray(bubble.polygon?.takeIf { it.size == 8 }))
+        // 译文专用四边形（2026-11-21）：只有和 polygon 不同源时才下发，省流量。
+        if (bubble.textPolygon != null && bubble.textPolygon != bubble.polygon) {
+            append(",\"text_polygon\":").append(pointArray(bubble.textPolygon.takeIf { it.size == 8 }))
+        }
         append(",\"rotation_deg\":").append(bubble.rotationDeg?.let { num(it) } ?: "null")
         append(",\"fill_box\":").append(boxObject(bubble.fillBox))
         append(",\"region_polygon\":").append(pointArray(bubble.regionPolygon))
@@ -228,6 +240,10 @@ object BrowserSceneBuilder {
     private fun floatArrayJson(values: FloatArray): String =
         values.joinToString(prefix = "[", postfix = "]", separator = ",") { num(it) }
 
+    /** 字符串数组 → `["a","b"]`（接缝两侧气泡 id，2026-11-21）。 */
+    private fun stringArrayJson(values: List<String>): String =
+        values.joinToString(prefix = "[", postfix = "]", separator = ",") { quote(it) }
+
     /** 扁平点数组（x,y 交替）→ `[{"x":..,"y":..}, ...]`；点数为奇数或缺省时输出 null。 */
     private fun pointArray(flat: List<Float>?): String {
         if (flat == null || flat.size < 6 || flat.size % 2 != 0) return "null"
@@ -275,13 +291,24 @@ object BrowserSceneBuilder {
         topStripHeightPx: Int,
         sourceWidthPx: Int,
         sourceHeightPx: Int,
-        bubbles: List<SceneBubble>
+        bubbles: List<SceneBubble>,
+        /**
+         * 接缝带顶掉的「两半」在本图 / 下一张图场景里的气泡 id（2026-11-21）。
+         *
+         * 渲染层据此在**接缝存活期间**持续摘掉两半 —— 滚动回看触发「原文 → 译文」
+         * 重贴时，宿主的一次性抑制登记已被消费，半块会被画回来（真机「重影」：
+         * 同一句台词两张图各画一遍）。字段缺省 = 老行为（宿主自己摘）。
+         */
+        ownBubbleIds: List<String> = emptyList(),
+        nextBubbleIds: List<String> = emptyList()
     ): String = buildString {
         append("{\"v\":1")
         append(",\"kind\":\"seam\"")
         append(",\"seam_key\":").append(quote(seamKey))
         append(",\"image_id\":").append(quote(imageId))
         append(",\"next_image_id\":").append(quote(nextImageId))
+        append(",\"own_bubble_ids\":").append(stringArrayJson(ownBubbleIds))
+        append(",\"next_bubble_ids\":").append(stringArrayJson(nextBubbleIds))
         append(",\"cleaned_url\":").append(cleanedUrl?.let { quote(it) } ?: "null")
         append(",\"band_left_px\":").append(bandLeftPx)
         append(",\"band_top_px\":").append(bandTopPx)
@@ -408,7 +435,15 @@ object BrowserSceneBuilder {
         }
         val x = (leftPx / stitchedWidthPx * 100f).coerceIn(0f, 100f)
         val yRaw = (topPx - topStripHeightPx) / sourceHeightPx * 100f
-        val y = if (allowOverflowY) yRaw.coerceIn(-100f, 100f) else yRaw.coerceIn(0f, 100f)
+        // 越界窗口 = 上下各一整个图高（-100..200）。
+        //
+        // 为什么上界不能是 100（2026-11-23 真机，방울토마토 接缝泡）：跨缝气泡的**下半截**
+        // 落在拼接图的底条里（= 下一张图的上半段），原图 y 天然 **>100%**：本图 1280 高、
+        // 顶条 256，字形框 1579~1938 → y=103.4%。以前只有下界放宽，上界仍钳 100，
+        // 整个盖板被上移 3.4% 图高（43px）——前 3 行盖得住，末行只盖到上沿，
+        // 译文最后一行下面露出半截原文（用户：「像被一条水平线切掉」）。
+        // 上界放到 200% 仍然是一个「防脏数据」的闸门（真气泡不会离图超过一整张）。
+        val y = if (allowOverflowY) yRaw.coerceIn(-100f, 200f) else yRaw.coerceIn(0f, 100f)
         val w = (widthPx / stitchedWidthPx * 100f).coerceIn(0f, 100f)
         val h = (heightPx / sourceHeightPx * 100f).coerceIn(0f, 100f)
         return floatArrayOf(x, y, w, h)

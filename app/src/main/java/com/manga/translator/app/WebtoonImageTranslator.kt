@@ -18,15 +18,18 @@ import com.manga.translator.overlay.erase.ErasePatch
 import com.manga.translator.store.AppSettings
 import com.manga.translator.store.EraseEngine
 import com.manga.translator.translate.BalancedLineBreaker
+import com.manga.translator.translate.CjkJoinerWhitespace
 import com.manga.translator.translate.Bubble
 import com.manga.translator.translate.BubbleGeometry
 import com.manga.translator.translate.LineBoxInkTightener
 import com.manga.translator.translate.NormalizedRect
 import com.manga.translator.translate.OcrBlockMergeRules
+import com.manga.translator.translate.QuadPoint
 import com.manga.translator.translate.ReadingOrder
 import com.manga.translator.translate.SourceScriptDetector
 import com.manga.translator.translate.TextAlignment
 import com.manga.translator.translate.TextBlock
+import com.manga.translator.translate.TextSkewEstimator
 import com.manga.translator.translate.TextLayoutMetrics
 import com.manga.translator.translate.TextQuadGeometry
 import com.manga.translator.translate.TranslationResult
@@ -1058,7 +1061,16 @@ class WebtoonImageTranslator(
                     ),
                     lineHeightPx = geometry.lineHeightPx,
                     fixedFontPx = geometry.fixedFontPx,
-                    hasTextPixels = hasTextPixels
+                    // 接缝带气泡也按原文行距排（2026-11-21）：带上是一份译文，行距跟原文才像。
+                    lineSpacingRatio = geometry.lineSpacingRatio,
+                    hasTextPixels = hasTextPixels,
+                    estimatedRotationDeg = geometry.estimatedRotationDeg,
+                    textQuad = SeamBandGeometry.sourcePercentPointsToStitched(
+                        geometry.textQuadPercent,
+                        source.width.toFloat(),
+                        source.height.toFloat(),
+                        topH.toFloat()
+                    )
                 )
                 crossOut += CrossBubblePart(
                     translatedText = bubble.translatedText.ifBlank { bubble.originalText },
@@ -1258,8 +1270,14 @@ class WebtoonImageTranslator(
         val regionPolygon: List<Float>?,
         val lineHeightPx: Float,
         val fixedFontPx: Float?,
+        /** 原文行距 ÷ 行高（2026-11-21）：接缝带气泡也要按原文行距排，0 = 量不到。 */
+        val lineSpacingRatio: Float = 0f,
         /** 接收页是否有文字像素（三态）；`false` 的条目不应进入接缝带。 */
-        val hasTextPixels: Boolean? = null
+        val hasTextPixels: Boolean? = null,
+        /** 墨迹行投影估的倾角（度，2026-11-21）：无四边形时补齐 rotation_deg。 */
+        val estimatedRotationDeg: Float? = null,
+        /** 译文专用四边形（拼接图像素扁平 8 个数，2026-11-21）：接缝带上做透视变形。 */
+        val textQuad: List<Float>? = null
     ) {
         /**
          * 带必须覆盖的全部框（遮罩 + 轮廓 + 排版框：译文排版可能比字形框大一圈）。
@@ -1347,6 +1365,19 @@ class WebtoonImageTranslator(
         band: SeamBandGeometry.Box,
         cleanedImage: Bitmap?
     ): BrowserSceneBuilder.SceneBubble? {
+        // 诊断（2026-11-21）：接缝气泡的行数/行框/盖板来源。Paddle 的逐行框是这轮新接入的，
+        // 「字号偏大」「行尾露原文」两类问题都要先看这三项是否自洽（src == boxes）。
+        // poly（2026-11-22）：下发四边形的 4 个顶点（百分比 TL/TR/BR/BL）——「最后一行斜度
+        // 不对」要靠它算上下边倾角与原图对比（百分比空间有 x/y 各向异性，离线换算像素再量）。
+        android.util.Log.d(
+            "MTSEAM",
+            "id=${entry.seamBubbleId} src=${entry.bubble.sourceLineCount}" +
+                " boxes=${entry.bubble.lineBoxes?.size ?: -1}" +
+                " cover=${entry.coverBox.width.toInt()}x${entry.coverBox.height.toInt()}" +
+                " poly=" + (entry.bubble.polygon?.takeIf { it.size == 4 }
+                    ?.joinToString(" ") { "${it.x},${it.y}" } ?: "none") +
+                " text=${entry.bubble.originalText.take(24)}"
+        )
         val bandHeight = band.height
         if (bandHeight <= 0.5f || band.width <= 0.5f) return null
         val layout = SeamBandGeometry.percentBox(
@@ -1359,6 +1390,18 @@ class WebtoonImageTranslator(
             band
         )
         val solid = entry.bubble.bgType.equals("solid", ignoreCase = true)
+        // ⚠️ 盖板/实底轮廓在**这里**不做任何「下沿兜底」——2026-11-23 已回退。
+        //
+        // 那两版兜底都是为了绕过「盖板偏上、末行露半截」，结果都在治标：
+        // - v1 把盖板下沿拉到排版框下沿 → 排版框是朝气泡内壁扩过的，白填充戳出气泡本体
+        //   （用户：「那个背景多了」）；
+        // - v2 改用「字形框（mask）下沿 + 8px」→ 但 ML Kit 没有四边形，maskPolygon 是 null，
+        //   兜底静默失效，末行照旧露（用户：「小番茄那页第 4 行被一条水平线切掉」）。
+        //
+        // 真正的病根在**坐标换算**：整个气泡落在下一张图的底条里时原图 y > 100%，被
+        // `stitchedRectPxToSource` 钳到 100% → 盖板整体上移 43px。已在那边修
+        // （`allowOverflowY`，见 resolveFinalBubbles 的注释），这里就该保持最朴素的口径：
+        // 盖板 = 字形框 + 几像素外扩，由宿主算好、原样换算到带内。
         return BrowserSceneBuilder.SceneBubble(
             id = entry.seamBubbleId,
             x = layout[0], y = layout[1], w = layout[2], h = layout[3],
@@ -1380,8 +1423,13 @@ class WebtoonImageTranslator(
                 originalHadOutline = entry.colors.originalHadOutline
             ),
             fontHeightPercent = entry.lineHeightPx / bandHeight * 100f,
+            // 接缝带气泡同样按原文行距排（2026-11-21）：Paddle 逐行框这轮带出来后才有这个值。
+            lineSpacingRatio = entry.lineSpacingRatio,
             polygon = entry.maskPolygon?.let { SeamBandGeometry.stitchedPointsToPercent(it, band) },
-            rotationDeg = entry.bubble.rotationDeg,
+            // 译文专用四边形（2026-11-21）：梯形只用于文字透视，遮罩仍用上面的 polygon。
+            textPolygon = entry.textQuad?.let { SeamBandGeometry.stitchedPointsToPercent(it, band) },
+            // 无四边形（ML Kit 多数块）时用墨迹行投影的倾角补齐（2026-11-21）。
+            rotationDeg = entry.bubble.rotationDeg ?: entry.estimatedRotationDeg,
             fillBox = null,
             regionPolygon = entry.regionPolygon?.let { SeamBandGeometry.stitchedPointsToPercent(it, band) },
             coverBox = SeamBandGeometry.percentBox(entry.coverBox, band),
@@ -1480,7 +1528,11 @@ class WebtoonImageTranslator(
                 // 描边只在背景多色时才要（背景 = 清理图里这一块）；缺项时保留描边。
                 needsStroke = prep.strokeFlags[index] ?: true,
                 polygon = geometry.maskPolygonPercent,
-                rotationDeg = bubble.rotationDeg,
+                // 译文专用四边形（2026-11-21）：逐行拼出的梯形只用于文字透视，
+                // 遮罩/擦字仍用上面的字形框（梯形会切掉更长中间行的两端）。
+                textPolygon = geometry.textQuadPercent,
+                // 无四边形（ML Kit 多数块）时用墨迹行投影的倾角补齐（2026-11-21）。
+                rotationDeg = bubble.rotationDeg ?: geometry.estimatedRotationDeg,
                 // 实底填充范围：只用**字形遮盖轮廓**（不再 ∪ 气泡外框）。
                 // 历史实现是「文字框 ∪ fill_box(气泡外框，限幅 1.4 倍)」，矩形四角会伸到
                 // 圆形气泡轮廓之外 → 用户反馈「扩张太大、超出气泡框」（2026-09-30）。
@@ -1642,7 +1694,21 @@ class WebtoonImageTranslator(
          * 对每一页每一条气泡都一样。现在逐气泡实测下发，渲染层按它设
          * `--mt-line-height`（见 `mt-overlay-renderer.js::resolveSourceLineHeight`）。
          */
-        val lineSpacingRatio: Float = 0f
+        val lineSpacingRatio: Float = 0f,
+        /**
+         * 墨迹行投影估出的倾角（度；2026-11-21）。ML Kit 没给 cornerPoints 时用它补
+         * `rotation_deg`，让斜置面板/斜排台词不被拍平。null = 水平/估不出。
+         */
+        val estimatedRotationDeg: Float? = null,
+        /**
+         * **译文用的**文字四边形（原图百分比，扁平 8 个数；2026-11-21）。
+         *
+         * 与 [maskPolygonPercent] 分开：遮罩/擦字必须覆盖全部字形（用字形框/合并框），
+         * 而译文要做**透视变形**时用的是「首行上边+末行下边」的梯形 ——
+         * 中间行更长时梯形会切掉它的两端，拿它当遮罩就会露出原文。
+         * null = 没有可用四边形（译文只做旋转或纯水平）。
+         */
+        val textQuadPercent: List<Float>? = null
     )
 
     /**
@@ -1673,6 +1739,12 @@ class WebtoonImageTranslator(
             // 这里取「精修框 ∪ 未精修 OCR 框」，保证窗口不小于 OCR 原始框。
             val tiltWindow = unionRect(refinedRect, prep.ocrRects[index])
             val vertical = bubble.layout.equals("vertical", ignoreCase = true)
+            // 原文行数：**检测器给出的行数**（ML Kit = `block.lines`，`countVisualLines` 现在会把
+            // 块内行数按组求和）。此前「两行并成一个块」会被算成 1 行 → 「框高 ÷ 行数」翻倍 →
+            // `font_height_percent` 翻倍 → 译文比原文大一大截、整块戳出气泡
+            // （用户 2026-10-14：「超出太多了吧」）。详见 `TextLayoutMetrics.countVisualLines`。
+            // 定义提前到这里：逐行框要按它做一致性闸（行框数 ≠ 行数 = 半套数据）。
+            val lineCount = renderer.resolveSourceLineCount(bubble.sourceLineCount, bubble.originalText)
             // -----------------------------------------------------------------
             // 逐行框（2026-10-14「字号以原文为基准」）：ML Kit 自带每行 boundingBox，
             // 并集 = 真实字形区。块级框偏松（含行距/内边距），粘到气泡描边时 OTSU
@@ -1682,7 +1754,8 @@ class WebtoonImageTranslator(
             // - 字形区 = 行框并集（横排）；斜排仍用墨迹最小外接矩形（行框在斜排下
             //   同样是 AABB，并集不比块框紧）；
             // - 字号基线 = 行高中位数（见下方 lineHeightPx）。
-            // Paddle / 跨缝合并泡拿不到逐行框 → null，行为与改动前一致。
+            // Paddle 的合并块由 `PaddleOcrBlockMerger` 按行产出、单行块 = 自己的框
+            // （2026-11-21）；远程 OCR 没有时为 null，走「块框 ÷ 行数 + 墨迹收紧」老路径。
             // -----------------------------------------------------------------
             val rawLineBoxesPx = bubble.lineBoxes
                 ?.filter { it.size == 4 && it.all { v -> v.isFinite() } }
@@ -1696,6 +1769,11 @@ class WebtoonImageTranslator(
                 }
                 ?.filter { it.width() > 1f && it.height() > 1f }
                 ?.takeIf { it.isNotEmpty() }
+                // 行框数必须等于原文行数（2026-11-21）：不等说明拿到的是**半套数据**
+                // （例如接缝成组时只有部分碎片带行框）。这时行高会被量偏、`maskRect` 只盖住
+                // 其中几行，行尾的原文字就从盖板两侧露出来 —— 宁可退回「块框 ÷ 行数」，
+                // 也不要拿半套行框去定字号/遮罩。
+                ?.takeIf { boxes -> vertical || boxes.size == lineCount }
             // -----------------------------------------------------------------
             // 逐行墨迹收紧 v2（2026-11-20 修「旁白文字偏左 + 字号偏大」真机回归）：
             // 发光字的辉光、贴着文字的暗纹会把 ML Kit 行框撑大且**不对称**（真机实测：
@@ -1753,15 +1831,49 @@ class WebtoonImageTranslator(
             val maskRect = when {
                 lineUnion == null -> inkGeometry?.rect ?: rawRect
                 inkGeometry?.quad != null -> inkGeometry.rect
-                else -> lineUnion
+                // 行框并集只覆盖「模型**认出来**的字」——ML Kit 对小标点 recall 差，
+                // 行尾那一串点会半截掉在外面，盖板跟着短一截（真机 2026-11-23 见
+                // [expandMaskWithBlockInk] 的注释）。用块框内的像素墨迹补回来。
+                else -> expandMaskWithBlockInk(lineUnion, rawRect, stitched, textLuma, bgLuma).also { mask ->
+                    if (mask.width() > lineUnion.width() + 1f ||
+                        mask.height() > lineUnion.height() + 1f
+                    ) {
+                        tiltProbe.append(
+                            "inkgrow=${mask.width().toInt()}x${mask.height().toInt()}" +
+                                "(line=${lineUnion.width().toInt()}x${lineUnion.height().toInt()}" +
+                                ",+r${"%.0f".format(mask.right - lineUnion.right)}" +
+                                "/+d${"%.0f".format(mask.bottom - lineUnion.bottom)}) "
+                        )
+                    }
+                }
             }
-            // 原文行数：**检测器给出的行数**（ML Kit = `block.lines`，`countVisualLines` 现在会把
-            // 块内行数按组求和）。此前「两行并成一个块」会被算成 1 行 → 「框高 ÷ 行数」翻倍 →
-            // `font_height_percent` 翻倍 → 译文比原文大一大截、整块戳出气泡
-            // （用户 2026-10-14：「超出太多了吧」）。详见 `TextLayoutMetrics.countVisualLines`。
-            val lineCount = renderer.resolveSourceLineCount(bubble.sourceLineCount, bubble.originalText)
-            val ocrPolygon = TextQuadGeometry.stitchedPolygonToSource(
-                polygon = bubble.polygon,
+            // 倾斜文字兜底（2026-11-21 第二轮）：ML Kit 的 cornerPoints 只对**部分块**
+            // 给出（真机一页 5 块里 1 块），没给时链路没有 polygon/倾角 → 斜置面板上的
+            // 台词被拍平（用户：「昨天看到的是没有解决」）。这里用墨迹行投影估倾角：
+            // 文字行方向让行投影直方图最尖锐；置信闸（对比 0° 的锐度增益）保证
+            // 正常横排一个字都不转。只影响**文字**旋转，遮罩仍按轴对齐框擦。
+            val estimatedRotationDeg = if (bubble.polygon == null && !vertical) {
+                estimateSkewFromStitched(stitched, lineUnion ?: maskRect)
+            } else {
+                null
+            }
+            if (estimatedRotationDeg != null) {
+                tiltProbe.append("skew=${"%.1f".format(estimatedRotationDeg)} ")
+            }
+            // 透视四边形（2026-11-21）：块四边形只带旋转；透视要用**逐行**四边形拼
+            // 「首行上边 + 末行下边」。只给译文变形用，遮罩仍按原框（见 textQuadPercent）。
+            val lineTiltQuadPx = if (bubble.polygon == null && !vertical && lineBoxesPx != null &&
+                lineBoxesPx.size >= 2
+            ) {
+                estimateLineTiltQuadPx(stitched, lineBoxesPx, tiltProbe)
+            } else {
+                null
+            }
+            if (lineTiltQuadPx != null) {
+                tiltProbe.append("persp=true ")
+            }
+            // 原文行数见上方 `lineCount`（已按它给逐行框做了一致性闸）。
+            val ocrPolygon = TextQuadGeometry.stitchedPolygonToSource(                polygon = bubble.polygon,
                 stitchedHeightPx = stitched.height,
                 topStripHeightPx = topH,
                 sourceHeightPx = srcH
@@ -1772,6 +1884,21 @@ class WebtoonImageTranslator(
                 topStripHeightPx = topH,
                 sourceHeightPx = srcH
             )
+            // 译文用的四边形：有 OCR 四边形就用它；否则用逐行拼接的透视梯形。
+            // 扁平化成 `[x0,y0,x1,y1,...]`（场景 JSON 的契约），百分比坐标系与 mask 一致。
+            val textQuadPercent = (ocrPolygon ?: lineTiltQuadPx?.let { quad ->
+                TextQuadGeometry.stitchedPolygonToSource(
+                    polygon = quad.map { point ->
+                        com.manga.translator.translate.QuadPoint(
+                            point.x / stitched.width * 100f,
+                            point.y / stitched.height * 100f
+                        )
+                    },
+                    stitchedHeightPx = stitched.height,
+                    topStripHeightPx = topH,
+                    sourceHeightPx = srcH
+                )
+            })?.flatMap { point -> listOf(point.x, point.y) }
             // 原文单行字高取**字形框**（不含排版外扩），否则字号会跟着外扩一起被放大。
             //
             // ⚠️ 有四边形（斜排）时字高必须取四边形的**厚度**（垂直于基线的那条边），
@@ -1795,15 +1922,28 @@ class WebtoonImageTranslator(
             // 字号基线：斜排四边形厚度 → 逐行框中位数（横排行高 / 竖排列宽）→
             // 块框 ÷ 行数（老口径兜底）。前两档都紧贴字形，「块框 ÷ 行数」会被
             // 块框松弛放大（见上方 lineBoxesPx 注释）。
+            //
+            // ⚠️ 四边形厚度档要过**行数一致性闸**（2026-11-22，用户「倾斜文本最后一行斜度不对」
+            // 这轮的配套）：接缝合并 / 逐行框去重之后 `lineCount` 可能比四边形实际跨的行数少
+            // （真机匾额：跨 3 行的透视梯形 ÷ lineCount=2 = 217px，行框中位数真值 ~66px）——
+            // 厚度 ÷ 行数一旦明显超过行框中位数（> [QUAD_PITCH_SANITY_RATIO]×），说明行数被
+            // 少算了，按它平分会把整段行距算进字高。此时退回行框中位数档。
+            val medianLineBoxHeightPx = lineBoxesPx?.let { boxes ->
+                TextLayoutMetrics.medianLineBoxDimPx(
+                    boxes.map { floatArrayOf(it.left, it.top, it.right, it.bottom) },
+                    vertical
+                )
+            }?.takeIf { it > 2f }
+            val quadPitchPx = if (quadThicknessPx > 2f) {
+                quadThicknessPx / lineCount.coerceAtLeast(1)
+            } else {
+                0f
+            }
+            val quadPitchSane = quadPitchPx <= 2f || medianLineBoxHeightPx == null ||
+                quadPitchPx <= medianLineBoxHeightPx * QUAD_PITCH_SANITY_RATIO
             var lineHeightPx = when {
-                quadThicknessPx > 2f -> quadThicknessPx / lineCount.coerceAtLeast(1)
-                lineBoxesPx != null -> {
-                    val median = TextLayoutMetrics.medianLineBoxDimPx(
-                        lineBoxesPx.map { floatArrayOf(it.left, it.top, it.right, it.bottom) },
-                        vertical
-                    )
-                    if (median > 2f) median else fallbackLineHeightPx
-                }
+                quadThicknessPx > 2f && quadPitchSane -> quadPitchPx
+                medianLineBoxHeightPx != null -> medianLineBoxHeightPx
                 else -> fallbackLineHeightPx
             }
             // -----------------------------------------------------------------
@@ -1955,6 +2095,10 @@ class WebtoonImageTranslator(
             } else {
                 0f
             }
+            tiltProbe.append(
+                "maxFit=${"%.1f".format(maxFitWidthPercent)}% " +
+                    "orig=[${bubble.originalText.replace("\n", "⏎").take(14)}] "
+            )
             // -----------------------------------------------------------------
             // 盖板区域（= 遮罩，与**排版框**彻底分开）
             //
@@ -1989,6 +2133,13 @@ class WebtoonImageTranslator(
                 coverPadPx + SeamBandGeometry.coverPadBottomExtraPx(lineHeightPx, hasQuad)
             val paddedQuadPercent = BrowserSceneBuilder.flattenQuad(maskQuadSource)
                 ?.let { inflatePercentQuadByPx(it, coverPadPx, srcW, srcH) }
+            // ⚠️ `allowOverflowY = true` 必不可少（2026-11-23 真机，방울토마토 接缝泡）：
+            // 气泡落在下一张图的**底条里**时（本图 1280 高，字形框 1579~1938，顶条 256 →
+            // 原图 y = 103.4%），钳到 100% 会把整个盖板**上移 3.4% 图高 = 43px**：
+            // 前 3 行还盖得住，末行（아마존이 있는 거야.）只剩上沿被盖 → 译文最后一行下面
+            // 露出半截原文，看着像被一条水平线切掉（用户截图）。本函数只做换算，不该替
+            // 调用方决定「能不能越界」；能否越界由调用方按场景声明（跨缝气泡的另一条
+            // 链路 `crossOut` 早就传了 true）。
             val maskRectPercent = BrowserSceneBuilder.stitchedRectPxToSource(
                 leftPx = maskRect.left,
                 topPx = maskRect.top,
@@ -1998,7 +2149,8 @@ class WebtoonImageTranslator(
                 stitchedHeightPx = stitched.height,
                 topStripHeightPx = topH,
                 sourceWidthPx = srcW,
-                sourceHeightPx = srcH
+                sourceHeightPx = srcH,
+                allowOverflowY = true
             )
             // 斜排：轮廓就是外扩后的四边形；轴对齐：轮廓就是外扩后的字形框四角。
             // 这里与盖板框共用同一组外扩值：轮廓（region_polygon）用来裁剪实底填充，
@@ -2092,7 +2244,9 @@ class WebtoonImageTranslator(
                 lineHeightPx = lineHeightPx,
                 fixedFontPx = fixedFontPx,
                 maxFitWidthPercent = maxFitWidthPercent,
-                lineSpacingRatio = sourceLineSpacingRatio
+                lineSpacingRatio = sourceLineSpacingRatio,
+                estimatedRotationDeg = estimatedRotationDeg,
+                textQuadPercent = textQuadPercent
             )
         }
         flushTiltProbe()
@@ -2771,9 +2925,264 @@ class WebtoonImageTranslator(
         return InkGeometry(RectF(quadLeft, quadTop, quadRight, quadBottom), corners)
     }
 
+    /**
+     * 墨迹行投影估倾角（2026-11-21，ML Kit 无四边形时的倾斜兜底）。
+     *
+     * 窗口用**行框并集**（纯文字，不含气泡描边/面板边框）—— 边框这类长直线会把
+     * 投影直方图的峰值带偏（离线实测：含金边框 4.0°，纯文字 9.0~9.5°）。
+     * 置信闸在 [TextSkewEstimator] 内部：水平文字的锐度增益 ≈1.0，会被拒绝。
+     */
+    private fun estimateSkewFromStitched(stitched: Bitmap, rect: RectF): Float? {
+        val left = rect.left.toInt().coerceIn(0, stitched.width - 1)
+        val top = rect.top.toInt().coerceIn(0, stitched.height - 1)
+        val right = rect.right.toInt().coerceIn(left + 1, stitched.width)
+        val bottom = rect.bottom.toInt().coerceIn(top + 1, stitched.height)
+        if (right - left < 16 || bottom - top < 16) return null
+        val w = right - left
+        val h = bottom - top
+        val pixels = IntArray(w * h)
+        runCatching { stitched.getPixels(pixels, 0, w, left, top, w, h) }.getOrElse { return null }
+        return runCatching {
+            TextSkewEstimator.estimateFromLuma(lumaArrayOf(pixels), w, h)
+        }.getOrNull()
+    }
+
+    /**
+     * 逐行墨迹四边形 → 多行块的**透视四边形**（拼接图像素，2026-11-21）。
+     *
+     * 多行文字块整体求最小外接矩形会退化（接近方形），但**单行**是细长块，
+     * 每行用墨迹最小外接矩形取**中心/尺寸**、再用**行投影**取角度：
+     *
+     * ⚠️ 角度不能用最小外接矩形的（真机实锤）：末行带 `(0/1)` 这类高字形时，
+     * 矩形的长边被“压平” —— 实测末行真实 ~7.3°，矩形给 2.2°，渲染出来末行几乎水平
+     * （用户：「最下面这一行明显和原图的倾斜度不一样」）。行投影对字形形状不敏感。
+     * 两个角度差太多（>10°）时退回矩形角度（投影可能锁到别的方向）。
+     *
+     * ## v2（2026-11-22，用户「倾斜文本最后一行斜度不对」）：先重切**墨迹行带**
+     *
+     * OCR 的逐行框会被「斜排 + 断行拼接」合并成**跨行大框**（真机匾额：ML Kit 把
+     * 3 行并成 2 框，大框的 AABB 跨了 3 行）——拿这种框当「首行 / 末行」，底边角度
+     * 就是「两行混合」的值（实测下发 8.5°，末行真值 7.25°）。v2 先在行框并集窗口里
+     * 按**块级投影角**重切墨迹行带（[TextSkewEstimator.inkRowBands]，对齐参考项目
+     * 「逐行几何来自墨迹，不来自 OCR 分组」的口径），取**首、末两条行带**重建梯形；
+     * 行带不足 / 重建失败时退回上面的逐行框路径。
+     */
+    private fun estimateLineTiltQuadPx(
+        stitched: Bitmap,
+        lineBoxesPx: List<RectF>,
+        probe: StringBuilder? = null
+    ): List<QuadPoint>? {
+        val union = RectF(lineBoxesPx[0])
+        for (i in 1 until lineBoxesPx.size) union.union(lineBoxesPx[i])
+        val blockSkew = estimateSkewFromStitched(stitched, union)
+        if (blockSkew == null) {
+            probe?.append("bands=skew_null ")
+        } else {
+            val bands = windowInkBands(stitched, union, blockSkew)
+            probe?.append("bands=${bands.size}@${"%.1f".format(blockSkew)} ")
+            if (bands.size >= 2) {
+                val firstQuad = lineTiltQuadFromWindow(stitched, bands.first().rect, bands.first())
+                val lastQuad = lineTiltQuadFromWindow(stitched, bands.last().rect, bands.last())
+                if (firstQuad == null) probe?.append("band_first_null ")
+                if (lastQuad == null) probe?.append("band_last_null ")
+                if (firstQuad != null && lastQuad != null) {
+                    TextQuadGeometry.mergeLineQuads(listOf(firstQuad, lastQuad))?.let {
+                        val topDeg = Math.toDegrees(
+                            kotlin.math.atan2(
+                                (it[1].y - it[0].y).toDouble(),
+                                (it[1].x - it[0].x).toDouble()
+                            )
+                        )
+                        val bottomDeg = Math.toDegrees(
+                            kotlin.math.atan2(
+                                (it[2].y - it[3].y).toDouble(),
+                                (it[2].x - it[3].x).toDouble()
+                            )
+                        )
+                        // 3° 死区（2026-11-22 回归闸，对齐参考项目）：水平文字的墨迹
+                        // 噪声也能量出 1~3° 的角，任何一边贴地 → 该块按水平处理。
+                        if (TextQuadGeometry.isPerspectiveQuad(it)) {
+                            probe?.append(
+                                "band_quad=ok(${String.format("%.2f/%.2f", topDeg, bottomDeg)}) "
+                            )
+                            return it
+                        }
+                        probe?.append(
+                            "band_quad=flat(${String.format("%.2f/%.2f", topDeg, bottomDeg)}) "
+                        )
+                    }
+                    probe?.append("band_quad=degenerate ")
+                }
+            }
+        }
+        probe?.append("band_fallback=box ")
+        val quads = ArrayList<List<QuadPoint>>(lineBoxesPx.size)
+        for (box in lineBoxesPx) {
+            val quad = lineTiltQuadFromWindow(stitched, box) ?: return null
+            quads += quad
+        }
+        val boxed = TextQuadGeometry.mergeLineQuads(quads)
+        // 回退路径同样要过死区：水平文字的行框噪声不该产出斜四边形。
+        if (boxed != null && !TextQuadGeometry.isPerspectiveQuad(boxed)) {
+            probe?.append("box_quad=flat ")
+            return null
+        }
+        return boxed
+    }
+
+    /** 一条墨迹行带的窗口（拼接图坐标 AABB + 带内 ry 区间，屏蔽相邻行墨迹用）。 */
+    private class InkBandWindow(
+        val rect: RectF,
+        val ryLo: Double,
+        val ryHi: Double,
+        val origin: RectF,
+        val angleDeg: Float
+    )
+
+    /**
+     * 单个窗口（一行行框 / 一条墨迹行带）→ 该行的四边形（拼接图像素，TL/TR/BR/BL）。
+     *
+     * 口径同 v1：最小外接矩形给中心/长宽、行投影给角度（差 >10° 退回矩形角度），
+     * 再按「修正后的角度」重建四边形。窗口太小 / 墨迹不可信 / 角度离谱返回 null。
+     *
+     * ⚠️ [band] 非 null 时先做**带内屏蔽**：斜排行的 AABB 会与相邻行的 AABB 重叠
+     * （真机匾额：第 3 行窗口混进第 2 行尾部 → 投影角 7.25° 被拉到 8.5°），量角前
+     * 必须把 ry 在带区间之外的像素抹成窗口众数（= 背景色）。
+     */
+    private fun lineTiltQuadFromWindow(
+        stitched: Bitmap,
+        box: RectF,
+        band: InkBandWindow? = null
+    ): List<QuadPoint>? {
+        if (box.width() < 24f || box.height() < 8f) return null
+        val left = box.left.toInt().coerceIn(0, stitched.width - 1)
+        val top = box.top.toInt().coerceIn(0, stitched.height - 1)
+        val right = box.right.toInt().coerceIn(left + 1, stitched.width)
+        val bottom = box.bottom.toInt().coerceIn(top + 1, stitched.height)
+        val w = right - left
+        val h = bottom - top
+        if (w < 24 || h < 8) return null
+        val pixels = IntArray(w * h)
+        runCatching { stitched.getPixels(pixels, 0, w, left, top, w, h) }.getOrElse { return null }
+        var luma = lumaArrayOf(pixels)
+        if (band != null) {
+            // **单侧**带屏蔽（2026-11-22 第二版）：只抹「带下方」的墨迹（= 下一行的字尾）。
+            //
+            // 为什么不双侧：ry 行带边界来自 0.10×峰值的 run 检测，边缘的字缘像素会被
+            // 误删——真机匾额末行的左端字缘被削后，基线拟合从 8.05° 变成 9.63°（实锤）。
+            // 而底缘拟合取「每列最低墨迹」，上方邻行的墨迹天然低于本行基线、不会被
+            // 取到；鲁棒剔除负责兜住列间隙里偶发取到邻行的列。带下方必须挡：有下一行
+            // 时它的字尾才是每列最低点，会把基线拽向下一行。
+            val mode = modeOf(luma)
+            val cosT = kotlin.math.cos(Math.toRadians(band.angleDeg.toDouble()))
+            val sinT = kotlin.math.sin(Math.toRadians(band.angleDeg.toDouble()))
+            for (y in 0 until h) {
+                val rowBase = y * w
+                for (x in 0 until w) {
+                    val ux = x + box.left - band.origin.left
+                    val uy = y + box.top - band.origin.top
+                    val ry = uy * cosT - ux * sinT
+                    if (ry >= band.ryHi + 2.0) {
+                        luma[rowBase + x] = mode
+                    }
+                }
+            }
+        }
+        val rect = runCatching {
+            com.manga.translator.translate.TextTiltEstimator.estimateRectFromLuma(
+                luma, w, h,
+                // 允许水平行：透视下最平的一行可能只有 2~3°，默认闸（≥3°）会拒掉它。
+                minAbsDeg = 0f
+            )
+        }.getOrNull() ?: return null
+        if (kotlin.math.abs(rect.angleDeg) > 30f) return null
+        val projected = runCatching {
+            com.manga.translator.translate.TextSkewEstimator.estimateFromLuma(luma, w, h)
+        }.getOrNull()
+        // 基线角优先（2026-11-22 用户「底边应该取底边的角度」）：行投影锐度在真实角附近
+        // 是宽平台（匾额末行 7~9° 的锐度差 < 2%），最小外接矩形又被高字形压平；
+        // 基线是直的——每列墨迹最低点的鲁棒拟合，对字形分布/标点/辉光都不敏感。
+        // 与矩形角差 >12° 说明基线锁到了别的东西（装饰线/邻行残墨），退回投影口径。
+        val baselineDeg = if (band != null) runCatching {
+            com.manga.translator.translate.TextSkewEstimator.baselineAngleFromLuma(
+                luma, w, h, band.angleDeg
+            )
+        }.getOrNull() else null
+        val angle = when {
+            baselineDeg != null && kotlin.math.abs(baselineDeg - rect.angleDeg) <= 12f -> baselineDeg
+            projected != null && kotlin.math.abs(projected - rect.angleDeg) <= 10f -> projected
+            else -> rect.angleDeg
+        }
+        // 用矩形估的**中心与长宽** + 修正后的角度重建该行四边形（裁剪区坐标）。
+        val corners = rect.corners
+        val cx = (corners[0].x + corners[1].x + corners[2].x + corners[3].x) / 4f
+        val cy = (corners[0].y + corners[1].y + corners[2].y + corners[3].y) / 4f
+        val longSide = kotlin.math.hypot(corners[1].x - corners[0].x, corners[1].y - corners[0].y)
+        val shortSide = kotlin.math.hypot(corners[3].x - corners[0].x, corners[3].y - corners[0].y)
+        if (longSide < 16f || shortSide < 2f) return null
+        val rebuilt = com.manga.translator.translate.TextTiltEstimator.rotateBoxCorners(
+            cx - longSide / 2f, cy - shortSide / 2f,
+            cx + longSide / 2f, cy + shortSide / 2f,
+            angle
+        )
+        return rebuilt.map { point ->
+            QuadPoint(point.x + box.left, point.y + box.top)
+        }
+    }
+
+    /** 灰度数组的众数（出现最多的值 ≈ 背景色；带内屏蔽用）。 */
+    private fun modeOf(luma: IntArray): Int {
+        val histogram = IntArray(256)
+        for (value in luma) histogram[value.coerceIn(0, 255)]++
+        var best = 0
+        var bestCount = -1
+        for (v in 0..255) {
+            if (histogram[v] > bestCount) {
+                bestCount = histogram[v]
+                best = v
+            }
+        }
+        return best
+    }
+
+    /** 窗口内的墨迹行带（[TextSkewEstimator.inkRowBands] 的 Bitmap 包装，坐标回到拼接图）。 */
+    private fun windowInkBands(
+        stitched: Bitmap,
+        window: RectF,
+        angleDeg: Float
+    ): List<InkBandWindow> {
+        val left = window.left.toInt().coerceIn(0, stitched.width - 1)
+        val top = window.top.toInt().coerceIn(0, stitched.height - 1)
+        val right = window.right.toInt().coerceIn(left + 1, stitched.width)
+        val bottom = window.bottom.toInt().coerceIn(top + 1, stitched.height)
+        val w = right - left
+        val h = bottom - top
+        if (w < 32 || h < 24) return emptyList()
+        val pixels = IntArray(w * h)
+        runCatching { stitched.getPixels(pixels, 0, w, left, top, w, h) }.getOrElse { return emptyList() }
+        val bands = runCatching {
+            com.manga.translator.translate.TextSkewEstimator.inkRowBands(lumaArrayOf(pixels), w, h, angleDeg)
+        }.getOrNull() ?: return emptyList()
+        val origin = RectF(left.toFloat(), top.toFloat(), right.toFloat(), bottom.toFloat())
+        return bands.map { band ->
+            InkBandWindow(
+                rect = RectF(
+                    band.rect[0] + left,
+                    band.rect[1] + top,
+                    band.rect[2] + 1f + left,
+                    band.rect[3] + 1f + top
+                ),
+                ryLo = band.ryLo,
+                ryHi = band.ryHi,
+                origin = origin,
+                angleDeg = angleDeg
+            )
+        }
+    }
+
+
     /** ARGB → 0-255 亮度（Rec.601 加权，与墨迹收紧/取色同一口径）。 */
-    private fun colorLuma(color: Int): Int =
-        ((color shr 16 and 0xFF) * 299 + (color shr 8 and 0xFF) * 587 + (color and 0xFF) * 114) / 1000
+    private fun colorLuma(color: Int): Int =        ((color shr 16 and 0xFF) * 299 + (color shr 8 and 0xFF) * 587 + (color and 0xFF) * 114) / 1000
 
     private fun lumaArrayOf(pixels: IntArray): IntArray {
         val luma = IntArray(pixels.size)
@@ -2797,7 +3206,8 @@ class WebtoonImageTranslator(
         stitched: Bitmap,
         rect: RectF,
         textLuma: Int,
-        bgLuma: Int
+        bgLuma: Int,
+        edgeGateRatio: Float = LineBoxInkTightener.PROFILE_GATE_RATIO
     ): Pair<RectF?, LineBoxInkTightener.Reason> {
         val left = rect.left.toInt().coerceIn(0, stitched.width - 1)
         val top = rect.top.toInt().coerceIn(0, stitched.height - 1)
@@ -2812,7 +3222,9 @@ class WebtoonImageTranslator(
         runCatching { stitched.getPixels(pixels, 0, w, left, top, w, h) }
             .getOrElse { return null to LineBoxInkTightener.Reason.SMALL_BOX }
         val outcome = runCatching {
-            LineBoxInkTightener.tightenDetailed(lumaArrayOf(pixels), w, h, textLuma, bgLuma)
+            LineBoxInkTightener.tightenDetailed(
+                lumaArrayOf(pixels), w, h, textLuma, bgLuma, edgeGateRatio
+            )
         }.getOrNull() ?: return null to LineBoxInkTightener.Reason.NO_CORE
         val bounds = outcome.bounds ?: return null to outcome.reason
         return RectF(
@@ -2852,6 +3264,131 @@ class WebtoonImageTranslator(
         val tightArea = (tightRight - tightLeft) * (tightBottom - tightTop)
         if (tightArea <= 0f || tightArea >= originalArea * 0.92f) return null
         return RectF(tightLeft, tightTop, tightRight, tightBottom)
+    }
+
+    /**
+     * 遮罩框补齐：行框并集只覆盖「模型**认出来**的字」，把**块框里还剩下的真实墨迹**并回来。
+     *
+     * ## 为什么需要（2026-11-23 用户：「红色标记好像是包含省略号的，但是最后没有包含进去」）
+     *
+     * ML Kit 对小标点 recall 很差：原文 `알았습니다...` 只认成 `알았습니다..`，行框也就停在
+     * 点串之前。真机实测（同一泡，拼接图坐标）：
+     * - 行框并集右缘 764（= 收紧后的行框，`maskRect` 一直取它）；
+     * - 块框（内容框/红框）右缘 812 —— 用户看到并认可的框选范围；
+     * - 原文第三个点：中心 804、直径约 11px（在快照原图上量的）。
+     *
+     * 盖板 = 行框并集 + 5px 外扩 = 769 → 768~812 那一段整段没盖，两条点露在译文右边，
+     * 看起来就像「译文旁边粘着原文的点」。注意行框外的墨迹**任何收紧都救不回来**：
+     * 它压根不在行框里，必须先回到块框去量。
+     *
+     * ## 为什么不是直接用块框
+     *
+     * 块框含行距/内边距（本项目历史真机：4 行泡块框让字号大 1/3、白盖板戳出气泡下沿），
+     * 直接拿来当遮罩会把空白也算进去。这里要的是**像素证据**：在块框里反推真实墨迹
+     * —— 正常气泡上它约等于行框并集（收紧照旧生效），只有「块框里有、行框里没有」的墨
+     * （= 模型漏认的标点）才会被补进来。
+     *
+     * ## 两侧闸门
+     *
+     * 每侧最多补 [BLOCK_INK_GROW_PX] 个像素（**绝对像素，不按比例**，2026-11-23 用户
+     * 「这个遮罩应该不按比例外扩。外扩只要几个像素就行了」）。理由是补的东西只有一种：
+     * OTSU/取色把收笔、抗锯齿这类浅像素判成背景，行框比真实墨迹小 1~3px。
+     *
+     * ⚠️ 曾经按边长 25% 给额度，那是错的：2 行小气泡高 100px → 25px 额度，足够一路伸到
+     * 下一行的标点上、再在字中间停下（真机：译文下面那个 `?` 上沿被擦掉、下沿留着，
+     * 用户「下面那个问号被遮住了一半」）。盖板边缘落在字里只有两种正当结局 ——
+     * 整块盖住，或者一点都不盖；按比例外扩必然产出「切一半」。
+     *
+     * 5px 这个量级还有一个好处：任何字形都比它高，所以永远不会切进一个字里。
+     * 万一取色不可用而退回 OTSU（见下），辉光/描边会把墨迹整段外扩，远超 5px，
+     * 那一侧就不补 —— 宁可维持现状，也不把「盖板大出一圈」带回来。
+     *
+     * ## 为什么优先用取色字核而不是 OTSU
+     *
+     * 块框里可能混着辉光（发光字旁白）。OTSU 只看亮度双峰，会把辉光算成墨迹 → 盖板整圈
+     * 变大（这正是 v1 收紧在真机一条都没触发的原因）。取色字核（[LineBoxInkTightener]）
+     * 的阈值偏向文字色，辉光被挡在外面，而**实心黑点**跟正文同色，能过。
+     *
+     * 闸门这里传 0：这一档要回答的是「块框里**还有没有**墨」，不是「这墨够不够密」。
+     * 行尾的点只有 3~4 个像素宽、投影远低于笔画峰值，按 15% 会被当噪声筛掉 ——
+     * 那正是要补回来的东西。
+     *
+     * 已知取舍：块框压住描边时该侧仍可能多盖几像素（白气泡上看不出来）。反向的代价是
+     * 「原文露在译文旁边」，用户已经反复投诉过那一类，所以这一侧选择多盖。
+     */
+    private fun expandMaskWithBlockInk(
+        lineUnion: RectF,
+        blockRect: RectF,
+        stitched: Bitmap,
+        textLuma: Int?,
+        bgLuma: Int?
+    ): RectF {
+        // 判据是「块框和行框并集**基本是同一块字**」，不是「块框严格包住行框」。
+        //
+        // 2026-11-23 真机日志（35 条 MTMASK 里 30 条 skip=nocover）证明严格包含是错的判据：
+        //   line=467,1321,778,1582  block=467,1320,809,1582   ← 右侧多 31px（= 漏认的标点）
+        //   line=330,1065,834,1419  block=313,1045,834,1403   ← 块框上/左更大，**下/右反而小 16px**
+        // 块框是 ML Kit 的块外框、行框并集是逐行框的并，两者本来就会在某一侧差几像素
+        // （边界像素归属 + 墨迹收紧）。只要有一侧差 1px，整条气泡就被判死 —— 该补的标点
+        // 一个都没补上，用户看到的还是「原文露在译文旁边」。
+        // 换成**重叠面积占比**：同一块字 ≥ 75% 就认为可信（相邻气泡的正常重叠远低于这个）。
+        val sameText = sameTextBlock(
+            floatArrayOf(lineUnion.left, lineUnion.top, lineUnion.right, lineUnion.bottom),
+            floatArrayOf(blockRect.left, blockRect.top, blockRect.right, blockRect.bottom)
+        )
+        if (!sameText) {
+            android.util.Log.d("MTMASK", "skip=nocover line=${maskTag(lineUnion)} block=${maskTag(blockRect)}")
+            return lineUnion
+        }
+        val profile = if (textLuma != null && bgLuma != null) {
+            tightenLineBoxByProfile(stitched, blockRect, textLuma, bgLuma, edgeGateRatio = 0f)
+        } else {
+            null
+        }
+        val ink = profile?.first ?: inkBoxOf(stitched, blockRect)
+        if (ink == null || ink.width() <= 1f || ink.height() <= 1f) {
+            android.util.Log.d(
+                "MTMASK",
+                "skip=noink reason=${profile?.second} line=${maskTag(lineUnion)} block=${maskTag(blockRect)}"
+            )
+            return lineUnion
+        }
+        val grown = growMaskSides(
+            line = floatArrayOf(lineUnion.left, lineUnion.top, lineUnion.right, lineUnion.bottom),
+            ink = floatArrayOf(ink.left, ink.top, ink.right, ink.bottom),
+            capPx = BLOCK_INK_GROW_PX
+        )
+        val grownRect = RectF(grown[0], grown[1], grown[2], grown[3])
+        android.util.Log.d(
+            "MTMASK",
+            "grow line=${maskTag(lineUnion)} ink=${maskTag(ink)} -> ${maskTag(grownRect)}" +
+                " need=${(lineUnion.left - ink.left).toInt()}/${(lineUnion.top - ink.top).toInt()}" +
+                "/${(ink.right - lineUnion.right).toInt()}/${(ink.bottom - lineUnion.bottom).toInt()}" +
+                " cap=${BLOCK_INK_GROW_PX.toInt()}"
+        )
+        return grownRect
+    }
+
+    private fun maskTag(rect: RectF): String =
+        "${rect.left.toInt()},${rect.top.toInt()},${rect.right.toInt()},${rect.bottom.toInt()}"
+    /** `rect` 内的 OTSU 墨迹框（像素坐标）；拿不到返回 null。取色不可用时的兜底。 */
+    private fun inkBoxOf(stitched: Bitmap, rect: RectF): RectF? {
+        val left = rect.left.toInt().coerceIn(0, stitched.width - 1)
+        val top = rect.top.toInt().coerceIn(0, stitched.height - 1)
+        val right = rect.right.toInt().coerceIn(left + 1, stitched.width)
+        val bottom = rect.bottom.toInt().coerceIn(top + 1, stitched.height)
+        if (right - left < 8 || bottom - top < 8) return null
+        val bounds = runCatching {
+            com.manga.translator.translate.TextInkBounds.findInBitmap(
+                stitched, left, top, right, bottom
+            )
+        }.getOrNull() ?: return null
+        return RectF(
+            bounds[0].toFloat(),
+            bounds[1].toFloat(),
+            bounds[2].toFloat(),
+            bounds[3].toFloat()
+        )
     }
 
     /**
@@ -3235,6 +3772,27 @@ class WebtoonImageTranslator(
             "bubble_first_result_stats",
             "regions=${bubbleRegions.size} assignments=${assignments.size} final=${bubbles.size}"
         )
+        // 标点尾巴碎片诊断（2026-11-23，用户「……和问号识别到了但框里没有」）：
+        // 先回答「碎片到底存不存在」—— 碎片块一个都没有，说明问题在 OCR 块本身
+        // （标点从未单独成块、或已并入别的块），改合并判据不会有任何效果；
+        // 有碎片而没进任何气泡文本，才轮到 `block_merge_reject` / 归属环节。
+        val punctFragments = usableBlocks.filter { OcrBlockMergeRules.isPunctuationFragmentText(it.text) }
+        if (punctFragments.isNotEmpty() || usableBlocks.size <= PUNCT_BLOCK_DUMP_LIMIT) {
+            timer.mark(
+                "punct_fragment",
+                "blocks=${usableBlocks.size}(pre=${structureBlocks.size}) frag=${punctFragments.size} :: " +
+                    usableBlocks.joinToString(" ˌ ") { block ->
+                        "[${block.text.replace('\n', '⏎').take(12)}]" +
+                            "@${block.left.toInt()},${block.top.toInt()}," +
+                            "${(block.right - block.left).toInt()}x${(block.bottom - block.top).toInt()}"
+                    } +
+                    " || final=" + bubbles.joinToString(" ˌ ") { bubble ->
+                        "[${bubble.originalText.replace('\n', '⏎').take(18)}]" +
+                            "@${bubble.x.toInt()},${bubble.y.toInt()}," +
+                            "${bubble.w.toInt()}x${bubble.h.toInt()}"
+                    }
+            )
+        }
         // 气泡级尾巴合并（2026-11-20，issue⑥ 第三轮）：块级合并层拦不住的拆分
         // （区域归属分家 / 拆散组永不回并）存活到气泡列表时，用 SeamSplitLineTail 同一套
         // 窄判据把「主体 + 贴缝单行尾巴」并回一个气泡 —— 一份译文、一个字号。
@@ -3430,17 +3988,28 @@ class WebtoonImageTranslator(
             .trim()
         if (originalText.isBlank()) return null
         val quad = TextQuadGeometry.quadOf(memberBlocks, imageWidth, imageHeight)
-        val lineBoxesPercent = memberBlocks.flatMap { block -> block.lineBoxes.orEmpty() }
+        // 逐行框先按视觉行去重（判据同 `BubbleFirstRegionPlanner`）：去重后的条数就是行数，
+        // 两者同源才不会出现「行数 4、行框 2」→ 字号量偏 + 盖板只盖住部分行（露原文）。
+        val rawLocalBoxes = memberBlocks.flatMap { block -> block.lineBoxes.orEmpty() }
             .filter { it.size >= 4 }
-            .map { lb ->
-                floatArrayOf(
-                    (lb[0] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
-                    (lb[1] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f),
-                    (lb[2] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
-                    (lb[3] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f)
-                )
-            }
-            .takeIf { it.isNotEmpty() }
+        val localBoxes = if (memberBlocks.all { !it.lineBoxes.isNullOrEmpty() }) {
+            TextLayoutMetrics.dedupeLineBoxes(rawLocalBoxes, vertical = false)
+        } else {
+            emptyList()
+        }
+        val localLineCount = if (localBoxes.isNotEmpty()) {
+            localBoxes.size
+        } else {
+            TextLayoutMetrics.countVisualLines(memberBlocks)
+        }
+        val lineBoxesPercent = localBoxes.takeIf { it.isNotEmpty() }?.map { lb ->
+            floatArrayOf(
+                (lb[0] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
+                (lb[1] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f),
+                (lb[2] / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
+                (lb[3] / imageHeight.toFloat() * 100f).coerceIn(0f, 100f)
+            )
+        }
         return Bubble(
             x = (leftPx / imageWidth.toFloat() * 100f).coerceIn(0f, 100f),
             y = (topPx / imageHeight.toFloat() * 100f).coerceIn(0f, 100f),
@@ -3456,7 +4025,7 @@ class WebtoonImageTranslator(
             contentH = (rawHeight / imageHeight.toFloat() * 100f).coerceIn(0f, 100f),
             // 本地兜底分组同样按逐行框推断原文对齐
             alignment = TextAlignment.infer(memberBlocks, imageWidth.toFloat()),
-            sourceLineCount = TextLayoutMetrics.countVisualLines(memberBlocks),
+            sourceLineCount = localLineCount,
             polygon = quad.first,
             rotationDeg = quad.second,
             lineBoxes = lineBoxesPercent
@@ -3868,6 +4437,12 @@ class WebtoonImageTranslator(
     companion object {
         private const val TAG = "WebtoonImageTranslator"
 
+        /**
+         * `punct_fragment` 诊断的整块转储阈值（2026-11-23）：这块图里的 OCR 块不超过这个数
+         * 就整份打出来，方便直接回答「标点碎片到底有没有单独成块」。超过就不打（长页噪声太多）。
+         */
+        private const val PUNCT_BLOCK_DUMP_LIMIT = 24
+
         private const val LOCAL_BUBBLE_PADDING_RATIO = 0.10f
         private const val LOCAL_BUBBLE_MIN_PADDING_PX = 6f
 
@@ -3886,6 +4461,82 @@ class WebtoonImageTranslator(
          * 清理图纹理不够用）。3px 与盖板外扩的下限（`SeamBandGeometry.COVER_PAD_MIN_PX`）同口径。
          */
         private const val SEAM_BAND_PAD_PX = 3f
+
+        /**
+         * 遮罩补齐时每侧最多外扩的**绝对像素**（2026-11-23 用户「不按比例外扩，
+         * 几个像素就行了」）。
+         *
+         * 只够补收笔/抗锯齿这类浅像素；任何字形都比它高，所以盖板边缘不可能切进字里。
+         * 按比例（旧值 25%）在 2 行小气泡上等于 25px，正够钻到下一行的标点中间去，
+         * 那条路已经废弃（见 [expandMaskWithBlockInk]）。
+         */
+        private const val BLOCK_INK_GROW_PX = 5f
+
+        /**
+         * 判「块框和行框并集是同一块字」所需的最小重叠面积占比（2026-11-23）。
+         *
+         * 严格包含会让「一侧差 1px」的气泡整条失效（真机 35 条里 30 条被这一条挡掉，
+         * 包括块框比行框并集**更大**的那种 —— 那正是漏认标点、最该补的情况）。
+         * 75% 的下限同时保证不会把相邻气泡的框当成这一块的参考。
+         */
+        private const val BLOCK_INK_MIN_OVERLAP = 0.75f
+
+        /**
+         * 块框和行框并集是不是**同一块字**（2026-11-23）。
+         *
+         * 不要求严格包含：块框是 ML Kit 的块外框、行框并集是逐行框的并，两者在某一侧
+         * 差几像素是常态（真机 35 条里 30 条被严格包含判死，其中就有「块框右侧多 31px
+         * = 漏认的标点」这种最该补的）。用重叠面积占比，阈值见 [BLOCK_INK_MIN_OVERLAP]。
+         *
+         * 参数用 `[l, t, r, b]` 而不接 `RectF`：与本模块其它几何判据（[growBubbleBottomPx]）
+         * 同口径，单测里不需要 android.graphics。
+         */
+        internal fun sameTextBlock(line: FloatArray, block: FloatArray): Boolean {
+            val lineW = line[2] - line[0]
+            val lineH = line[3] - line[1]
+            if (lineW <= 0f || lineH <= 0f) return false
+            val w = minOf(line[2], block[2]) - maxOf(line[0], block[0])
+            val h = minOf(line[3], block[3]) - maxOf(line[1], block[1])
+            if (w <= 0f || h <= 0f) return false
+            return w * h >= lineW * lineH * BLOCK_INK_MIN_OVERLAP
+        }
+
+        /**
+         * 遮罩逐侧外扩：**能完整盖住这一侧的墨迹才扩，否则这一侧一点都不动**（2026-11-23）。
+         *
+         * 用户原话：「这个遮罩应该不按比例外扩。外扩只要几个像素就行了」，以及
+         * 「下面那个问号被遮住了一半」。
+         *
+         * 为什么必须「全盖或不盖」：盖板边缘只要落在字形内部，用户看到的就是一个被横切的
+         * 标点 —— 比原文整块露在外面难看得多，而且没有稳定的「好」取值可调。
+         * 加上 `capPx` 是绝对像素（旧实现按边长 25%，2 行小泡就是 25px），能过闸的只剩
+         * 收笔/抗锯齿的浅像素；整行漏认的标点（40px+）过不了闸，整块留在外面 —— 这正是
+         * 用户要的（「没看到的不用盖住」）。
+         *
+         * @param line 行框并集 `[l,t,r,b]`
+         * @param ink  块框内实测墨迹 `[l,t,r,b]`
+         * @param capPx 单侧最大外扩像素（绝对，非比例）
+         * @return 外扩后的 `[l,t,r,b]`
+         */
+        internal fun growMaskSides(line: FloatArray, ink: FloatArray, capPx: Float): FloatArray {
+            fun grow(need: Float): Float = if (need > 0.5f && need <= capPx) need else 0f
+            // need = 墨迹超出这一侧的量；≤0 表示墨迹在行框里面，这一侧不需要动。
+            val left = grow(line[0] - ink[0])
+            val top = grow(line[1] - ink[1])
+            val right = grow(ink[2] - line[2])
+            val bottom = grow(ink[3] - line[3])
+            return floatArrayOf(line[0] - left, line[1] - top, line[2] + right, line[3] + bottom)
+        }
+
+        /**
+         * 「四边形厚度 ÷ 行数」相对**行框中位数**的 sanity 上限（2026-11-22）。
+         *
+         * 正常情况四边形每行厚度 ≈ 行高 × (1 + 行距比 − 1)（原文行距 1.1~1.9），
+         * 1.35 取中值；明显超过它说明四边形跨的行数比 `lineCount` 多（接缝合并 /
+         * 逐行框去重把行数少算了），厚度 ÷ 行数会把整段行距算进字高（真机匾额实测
+         * 217px vs 真值 66px）。见 [resolveFinalBubbles] 里的字号基线闸。
+         */
+        private const val QUAD_PITCH_SANITY_RATIO = 1.35f
 
         /**
          * 跨图气泡擦字时，按「移交过来的字形轮廓」夹紧后再外扩的像素数（2026-10-03）。
@@ -3924,8 +4575,14 @@ class WebtoonImageTranslator(
          *
          * 用户 2026-10-16 要求「只要不超过漫画里的对话框，就可以不进行自适应缩小」，
          * 见 [resolveLayoutFitRect]。
+         *
+         * 0.15 → 0.05（2026-11-22，用户「省略号没合并、文字框过窄」）：内缩是**四周**对称的，
+         * 横向也吃满 0.15×行高 —— 现场 와/이건 泡行高 131px（拼接图），两侧各缩 19.6px，
+         * 84px（屏）的气泡框被内缩成 71px，JS 行数守卫「保住原文 2 行」所需的最小宽度
+         * （~78px）装不下 → 行数守卫放弃 → 4 行挤出窄框。横向留白 2px 起步已经足够
+         * 「不贴描边」（译文居中，字形离容器边远）；纵向仍用同一值，只影响文字块居中。
          */
-        private const val LAYOUT_FIT_INSET_RATIO = 0.15f
+        private const val LAYOUT_FIT_INSET_RATIO = 0.05f
 
         /**
          * 区域框当「对话框」用的尺寸闸（见 [BubbleFitBoxPolicy.credibleContainer]）。
@@ -3945,16 +4602,24 @@ class WebtoonImageTranslator(
          * 字号和行数最好接近原文」。
          *
          * 所以横向允许放宽，但有两道上限同时生效：
-         * 1. 本比例（1.35）—— 相对字形框的硬上限，挡住容器量歪的极端情况；
+         * 1. 本比例（2.2）—— 相对字形框的硬上限，挡住容器量歪的极端情况；
          * 2. 气泡区域框本身（[BubbleFitBoxPolicy.confineToBubbleBox]）—— 「不超过气泡框」。
          *
          * 曾经锁成 1.0（完全不扩）是为了修「译文戳出椭圆」；但那是容器量到 1.84 倍导致的，
          * 真正该夹的是气泡框，不是一刀切不让扩。锁 1.0 的副作用是译文比原文长时只能
          * 多折行或缩字号，与「行数接近原文」直接冲突。
          *
+         * 1.35 → 2.2（2026-11-22，用户「省略号没合并、文字框过窄、哇只有一半」）：
+         * 1.35 档在「葫芦泡里短行韩文」上把排版框锁死在字形宽的 1.35 倍 —— 现场
+         * 와/이건 泡字形并集只有 41px（屏），译文「哇……这」保住原文 2 行需要
+         * ~67px，1.35 倍（53px）装不下 → JS 行数守卫放弃放宽 → 4 行挤出 + 省略号被
+         * `word-break:break-word` 强拆。上限提到 2.2 后仍被 confineToBubbleBox 夹在
+         * 气泡框内，而 JS 的放宽是「二分最小宽度保住原文行数」—— 不需要的气泡
+         * 一个像素都不放宽，只有这类短行泡才真正吃到余量。
+         *
          * 纵向不限：行数只由宽度决定，多出来的高度只是让文字块在框内居中。
          */
-        private const val LAYOUT_FIT_MAX_WIDTH_RATIO = 1.35f
+        private const val LAYOUT_FIT_MAX_WIDTH_RATIO = 2.2f
     }
 }
 
@@ -4123,7 +4788,9 @@ class BubbleImageRenderer {
          */
         sourceLineCount: Int = 0
     ): Float {
-        val trimmed = text.trim()
+        // 2026-11-22：画布链入口兜底 —— 译文里 CJK 邻接的空格是行拼接/旧行结构残留，
+        // 上屏前清掉（与 OverlayController / mt-overlay-renderer.js 同口径）。
+        val trimmed = CjkJoinerWhitespace.strip(text).trim()
         if (trimmed.isBlank() || rect.width() <= 2f || rect.height() <= 2f) return 0f
         val rotation = rotationDeg ?: 0f
         val rotated = kotlin.math.abs(rotation) > ROTATION_EPSILON_DEG
@@ -4398,6 +5065,10 @@ internal fun growBubbleBottomPx(
     if (newBottom <= rectBottom) return null
     return newBottom
 }
+
+
+
+
 
 
 

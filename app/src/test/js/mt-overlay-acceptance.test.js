@@ -775,6 +775,188 @@ const TILTED_POLYGON = [
 })();
 
 // ---------------------------------------------------------------------------
+// §7.5 放宽守行数（2026-11-21 用户口径）：「行数和字号都尽量还原原文」——
+// 放不下时先在 [字形框, 气泡框] 上二分**最小**放宽宽度保住**原字号**；
+// 原字号连气泡框全宽都装不下才缩字号（守住行数），0.90 闸否决才退回旧口径。
+// 内容层行数由 __mtStubContentScroll 按「探针宽度 − 0.3em 内边距 ÷ 字号」建模
+// （.mt-bubble 有 0.15em 横向 padding，与真实浏览器折行口径一致）。
+// ---------------------------------------------------------------------------
+(function widenKeepsOriginalFontAndLines() {
+  const TEXT_8 = "这泡译文有八个字";
+
+  function fitWithWiden({ maxFitPercent }) {
+    const page = freshPage();
+    const logs = [];
+    const originalLog = console.log;
+    console.log = (msg) => logs.push(String(msg));
+    let textNode = null;
+    try {
+      globalThis.__mtStubContentScroll = (inner) => {
+        const probe = inner.parentElement;
+        const size = parseFloat(probe.style.fontSize) || 0;
+        const boxWidth = parseFloat(probe.style.width) || 0;
+        if (!(size > 0)) return 0;
+        const capacity = Math.max(1, Math.floor((boxWidth - 0.3 * size) / size));
+        const lines = Math.ceil(TEXT_8.length / capacity);
+        return lines * size * 1.25;
+      };
+      apply(page, scene(page, [bubble({
+        translated_text: TEXT_8,
+        source_line_count: 3,
+        font_height_percent: 5,
+        max_fit_width_percent: maxFitPercent
+      })]));
+      const root = page.document.querySelector(".__mt_scene_root");
+      textNode = root.querySelector(".mt-text-layer");
+    } finally {
+      globalThis.__mtStubContentScroll = null;
+      console.log = originalLog;
+    }
+    const fit = logs.filter((line) => line.startsWith("MTFIT linefit"))[0] || "";
+    return {
+      node: textNode,
+      fit,
+      fontSize: parseFloat(textNode.style.fontSize),
+      widthPercent: parseFloat(textNode.style.width),
+      chosen: Number(/ chosen=([\d.]+)/.exec(fit)?.[1])
+    };
+  }
+
+  {
+    // ① 原字号在放宽后装得下：字号必须回到原文水平（ratio=1），行数 3，宽度 = 刚好够。
+    const a = fitWithWiden({ maxFitPercent: 46 });
+    check("widen restores the ORIGINAL font size (ratio=1) while keeping 3 lines",
+      a.fontSize >= 53.5 && a.fontSize <= 54.1, a);
+    check("widen grows the node width symmetrically (30% → ~44.6%)",
+      a.widthPercent > 30 && a.widthPercent < 46, a.widthPercent);
+    check("widen reports the minimal width and the bubble-box cap",
+      / widen=\d+\/120 cap=184/.test(a.fit), a.fit);
+    check("widen decision is recorded for the rebalancer",
+      Number(a.node.__mtFitLayout) > 100, a.node.__mtFitLayout);
+  }
+
+  {
+    // ② 原字号连气泡框全宽都装不下 → 全宽下缩字号守住 3 行（仍比旧 strict 字号大）。
+    const b = fitWithWiden({ maxFitPercent: 42 });
+    check("when the original font cannot fit even at the cap, shrink at the cap to keep 3 lines",
+      b.fontSize > 48 && b.fontSize < 54 && b.fontSize === b.chosen, b);
+    check("cap-shrink still widens the node to the cap width",
+      / widen=168\/120 cap=168/.test(b.fit), b.fit);
+  }
+
+  {
+    // ③ 没有放宽上限（旁白/老宿主）→ 退回旧口径：不放宽（widen=0 cap=0）。
+    const c = fitWithWiden({ maxFitPercent: 0 });
+    check("no cap means the legacy glyph-box guard decides (no widening)",
+      / widen=0 cap=0/.test(c.fit) && parseFloat(c.node.style.width) === 30, c);
+  }
+
+  {
+    // ④ 放得下就不放宽：行数没超原文 → 无 MTFIT 日志，宽度原样。
+    const page = freshPage();
+    let textNode = null;
+    try {
+      globalThis.__mtStubContentScroll = (inner) => {
+        const probe = inner.parentElement;
+        const size = parseFloat(probe.style.fontSize) || 0;
+        if (!(size > 0)) return 0;
+        const capacity = Math.max(1, Math.floor((parseFloat(probe.style.width) - 0.3 * size) / size));
+        return Math.ceil(2 / capacity) * size * 1.25;  // 「短句」2 字
+      };
+      apply(page, scene(page, [bubble({
+        translated_text: "短句",
+        source_line_count: 2,
+        font_height_percent: 5,
+        max_fit_width_percent: 46
+      })]));
+      const root = page.document.querySelector(".__mt_scene_root");
+      textNode = root.querySelector(".mt-text-layer");
+    } finally {
+      globalThis.__mtStubContentScroll = null;
+    }
+    check("no widening when the text already fits the source line count",
+      parseFloat(textNode.style.width) === 30 && !textNode.__mtFitLayout,
+      { width: textNode.style.width, layout: textNode.__mtFitLayout });
+  }
+
+  {
+    // ⑤ 缓存命中也要把放宽宽度补回来（场景重建换新节点后行数不能回弹）。
+    const page = freshPage();
+    try {
+      globalThis.__mtStubContentScroll = (inner) => {
+        const probe = inner.parentElement;
+        const size = parseFloat(probe.style.fontSize) || 0;
+        if (!(size > 0)) return 0;
+        const capacity = Math.max(1, Math.floor((parseFloat(probe.style.width) - 0.3 * size) / size));
+        return Math.ceil(TEXT_8.length / capacity) * size * 1.25;
+      };
+      const payload = () => scene(page, [bubble({
+        translated_text: TEXT_8,
+        source_line_count: 3,
+        font_height_percent: 5,
+        max_fit_width_percent: 46
+      })]);
+      apply(page, payload());
+      const first = page.document.querySelector(".mt-text-layer");
+      const widenedFirst = parseFloat(first.style.width);
+      page.Mt.removeScenes();
+      apply(page, payload());
+      const second = page.document.querySelector(".mt-text-layer");
+      check("re-applied scene restores the widened width from the font-fit cache",
+        Math.abs(parseFloat(second.style.width) - widenedFirst) < 0.01 && parseFloat(second.style.width) > 25,
+        { first: first.style.width, second: second.style.width });
+    } finally {
+      globalThis.__mtStubContentScroll = null;
+    }
+  }
+})();
+
+// ---------------------------------------------------------------------------
+// §7.6 canvas 与探针行数不一致时，重排不许写硬断行（2026-11-21 真机回归）。
+//
+// 现场：内容宽 113.98px，canvas 量「要不要去看」= 114.0px → 判 4 行，DOM 探针
+// 实际排 3 行。旧逻辑按 canvas 行数写死 4 行硬断行 —— 用户看到「放宽了还是 4 行」。
+// 现在行数以探针为准：不一致时把内容还原成原文，交给 DOM 在真实宽度上自然折行。
+// 这里用「探针模型不计内边距、canvas 估算计 1em/字」复现同一分歧。
+// ---------------------------------------------------------------------------
+(function rebalanceKeepsDomLineCount() {
+  const TEXT_8 = "十个字凑够一行半";
+  const page = freshPage();
+  const logs = [];
+  const originalLog = console.log;
+  console.log = (msg) => logs.push(String(msg));
+  let node = null;
+  try {
+    globalThis.__mtStubContentScroll = (inner) => {
+      const probe = inner.parentElement;
+      const size = parseFloat(probe.style.fontSize) || 0;
+      if (!(size > 0)) return 0;
+      const capacity = Math.max(1, Math.floor((parseFloat(probe.style.width) || 0) / size));
+      return Math.ceil(TEXT_8.length / capacity) * size * 1.25;
+    };
+    apply(page, scene(page, [bubble({
+      translated_text: TEXT_8,
+      source_line_count: 3,
+      font_height_percent: 5,
+      max_fit_width_percent: 43
+    })]));
+    const root = page.document.querySelector(".__mt_scene_root");
+    node = root.querySelector(".mt-text-layer");
+  } finally {
+    globalThis.__mtStubContentScroll = null;
+    console.log = originalLog;
+  }
+  const content = node.querySelector(".mt-bubble-content");
+  const keepLog = logs.filter((line) => line.startsWith("MTBREAK keep-dom-lines"))[0] || "";
+  check("rebalance trusts the probe line count instead of canvas greedy",
+    node.__mtFitLines === 3 && / canvasLines=\d+ probeLines=3/.test(keepLog), keepLog);
+  check("no hard line breaks are written when canvas disagrees with the DOM",
+    String(content.textContent).indexOf("\n") < 0, content.textContent);
+  check("widened width still applies in this case",
+    parseFloat(node.style.width) > 30, node.style.width);
+})();
+
+// ---------------------------------------------------------------------------
 // §7.3 字重默认 500/Medium（2026-10-16 用户定稿）：显式下发仍以它为准；
 //      测量探针必须用与节点**相同**的字重 —— 否则探针按一个档位量宽度、节点按另一档显示，
 //      溢出测不出来，译文会戳出气泡。
@@ -1373,6 +1555,81 @@ const TILTED_POLYGON = [
 })();
 
 // ---------------------------------------------------------------------------
+// §12.1b 接缝泡也要还原原文行数（2026-11-23 真机回归）。
+//
+// 现场（방울토마토 那页的图缝）：原文 3 行「모든 것이 / 바다에 / 잠겨 있으니..」，
+// 译文「一切都沉没在海里」8 个字在框内**一行就排得下**（173px < 273px），于是自然
+// 折行 = 1 行 —— 用户：「这里为什么译文只有一行啊」。行数还原函数本来能管这件事，但它
+// 的入口闸门是 `sourceLines × 3`（= 9），8 个字被挡在门外。现在闸门降到 ×2（可读性
+// 下限本身），8 个字排成 3 / 3 / 2，字号与框宽一个像素都不动。
+// ---------------------------------------------------------------------------
+(function seamRestoresSourceLineCount() {
+  const TEXT = "一切都沉没在海里";
+  const SRC_LINES = 3;
+  const BAND = 400;
+  const BUBBLE_W_PERCENT = 70;
+
+  function seamPage(text) {
+    const page = freshPage();
+    const second = page.document.createElement("img");
+    second.setAttribute("data-mt-id", "mt2");
+    second._setRect({ left: 0, top: 1000, width: 400, height: 1000 });
+    page.host.appendChild(second);
+    const payload = JSON.stringify({
+      v: 1, kind: "seam", seam_key: "mt1|mt2",
+      image_id: "mt1", next_image_id: "mt2", cleaned_url: null,
+      band_left_px: 40, band_top_px: 800,
+      band_width_px: BAND, band_height_px: BAND, top_h_px: 0,
+      source_width_px: 400, source_height_px: 1000,
+      bubbles: [bubble({
+        id: "s0", x: 5, y: 25, w: BUBBLE_W_PERCENT, h: 40,
+        original_text: "모든 것이\n바다에\n잠겨 있으니...",
+        translated_text: text,
+        source_line_count: SRC_LINES,
+        bg_type: "none", stitch_overflow: true, fixed_font_percent: null
+      })]
+    });
+    let node = null;
+    let content = null;
+    try {
+      // DOM 排版模型：每字 1em，内容宽 = 带宽 × 气泡宽% − 左右内边距。
+      globalThis.__mtStubContentScroll = (el) => {
+        const size = parseFloat((el.parentElement.style || {}).fontSize) || 0;
+        if (!(size > 0)) return 0;
+        const width = BAND * BUBBLE_W_PERCENT / 100 - 2 * 0.15 * size;
+        const capacity = Math.max(1, Math.floor(width / size));
+        let lines = 0;
+        String(el.textContent || "").split("\n").forEach((seg) => {
+          lines += Math.max(1, Math.ceil(seg.length / capacity));
+        });
+        return Math.max(1, lines) * size * 1.25;
+      };
+      page.Mt.applySeamSceneJson(payload);
+    } finally {
+      globalThis.__mtStubContentScroll = null;
+    }
+    const root = page.document.querySelector(".__mt_seam_root");
+    node = root && root.children[1];
+    content = node && node.querySelector(".mt-bubble-content");
+    return { node, content, text: String((content && content.textContent) || "") };
+  }
+
+  const tall = seamPage(TEXT);
+  check("seam bubble splits its translation into the source line count",
+    tall.text.split("\n").length === SRC_LINES, tall.text);
+  check("seam line restore keeps every line readable (no single-char row)",
+    tall.text.split("\n").every((line) => line.length >= 2), tall.text);
+  check("seam line restore leaves the fitted box width alone",
+    tall.node.style.width === BUBBLE_W_PERCENT + "%" && /^\d+(\.\d+)?px$/.test(tall.node.style.fontSize),
+    [tall.node.style.width, tall.node.style.fontSize]);
+
+  // 反例：译文短到「怎么分都有一行 ≤ 1 字」时必须放弃还原，保持自然折行。
+  const short = seamPage("一切都");
+  check("too-short seam translation keeps natural wrapping",
+    short.text.indexOf("\n") < 0, short.text);
+})();
+
+// ---------------------------------------------------------------------------
 // §12.2 接缝覆盖层的拒绝条件：几何不成立时必须返回 ok:false，让调用方保留两半渲染
 // （一条带会盖住页面间隙 / 两边缩放不一致时带上像素无法同时对齐）
 // ---------------------------------------------------------------------------
@@ -1694,7 +1951,7 @@ const TILTED_POLYGON = [
     top_h_px: 0,
     source_width_px: 400,
     source_height_px: 1000,
-    bubbles: [bubble({ id: "s0", x: 5, y: 25, w: 60, h: 40, bg_type: "none" })]
+    bubbles: [bubble({ id: "s0", x: 5, y: 25, w: 60, h: 40, bg_type: "none", translated_text: "缝带译文" })]
   };
 
   const band = page.Mt._resolveSeamBand(
@@ -1712,20 +1969,22 @@ const TILTED_POLYGON = [
   check("a real gap still reports page_gap with its measured size",
     wide.ok === false && wide.reason === "page_gap" && wide.gap_px === 120, wide);
 
-  // 先给两张图各布一个普通场景（含跨缝的两半 b0 / c0）
+  // 先给两张图各布一个普通场景（含跨缝的两半 b0 / c0）。
+  // 三份文本互不相同：场景间去重（§19）按「同文本 + 矩形重叠」判重复，
+  // dom-stub 的节点矩形回退到 host 矩形（全部相同），同文本会被误判。
   const ownScene = JSON.stringify({
     v: 1,
     kind: "scene",
     image_id: "mt1",
     cleaned_url: null,
-    bubbles: [bubble({ id: "b0", x: 10, y: 80, w: 50, h: 25, stitch_overflow: true })]
+    bubbles: [bubble({ id: "b0", x: 10, y: 80, w: 50, h: 25, stitch_overflow: true, translated_text: "上半句译文" })]
   });
   const nextScene = JSON.stringify({
     v: 1,
     kind: "scene",
     image_id: "mt2",
     cleaned_url: null,
-    bubbles: [bubble({ id: "c0", x: 10, y: -20, w: 50, h: 25, stitch_overflow: true })]
+    bubbles: [bubble({ id: "c0", x: 10, y: -20, w: 50, h: 25, stitch_overflow: true, translated_text: "下半句译文" })]
   });
   check("own half scene applies", JSON.parse(page.Mt.applySceneJson(ownScene)).ok === true);
   check("next half scene applies", JSON.parse(page.Mt.applySceneJson(nextScene)).ok === true);
@@ -1766,6 +2025,80 @@ const TILTED_POLYGON = [
   page.Mt.removeScenes();
   check("removeScenes clears suppressed record",
     page.Mt._suppressedHalves().length === 0, page.Mt._suppressedHalves().length);
+})();
+
+// ---------------------------------------------------------------------------
+// §14.1 接缝存活期间两半必须**持续**被摘掉（2026-11-21 真机「重影」回归）。
+//
+// 现场：接缝带 `mt84|mt85` 上屏、两侧各摘过一次后，滚动回到上方触发「原文 → 译文」
+// 重贴（场景按内容指纹重发、root 重建）—— 宿主侧的抑制登记是一次性的，下一张图
+// 那半块被画了回来，接缝层也还在 → 同一句台词两张图各画一遍（用户：「有好多重影」）。
+// 现在渲染层按 `own_bubble_ids` / `next_bubble_ids` 在接缝存活期间持续抑制。
+// ---------------------------------------------------------------------------
+(function seamHalvesStaySuppressedWhileSeamLives() {
+  const page = freshPage();
+  const second = page.document.createElement("img");
+  second.setAttribute("data-mt-id", "mt2");
+  second._setRect({ left: 0, top: 1000, width: 400, height: 1000 });
+  page.host.appendChild(second);
+
+  const seamPayload = {
+    v: 1,
+    kind: "seam",
+    seam_key: "mt1|mt2",
+    image_id: "mt1",
+    next_image_id: "mt2",
+    own_bubble_ids: ["b0"],
+    next_bubble_ids: ["c0"],
+    cleaned_url: null,
+    band_left_px: 0,
+    band_top_px: 800,
+    band_width_px: 400,
+    band_height_px: 200,
+    top_h_px: 0,
+    source_width_px: 400,
+    source_height_px: 1000,
+    bubbles: [bubble({ id: "s0", x: 5, y: 25, w: 60, h: 40, bg_type: "none", translated_text: "缝带译文" })]
+  };
+  const ownScene = JSON.stringify({
+    v: 1, image_id: "mt1", cleaned_url: null,
+    bubbles: [bubble({ id: "b0", x: 10, y: 80, w: 50, h: 25, stitch_overflow: true, translated_text: "上半句译文" })]
+  });
+  const nextScene = JSON.stringify({
+    v: 1, image_id: "mt2", cleaned_url: null,
+    bubbles: [bubble({ id: "c0", x: 10, y: -20, w: 50, h: 25, stitch_overflow: true, translated_text: "下半句译文" })]
+  });
+
+  function halfTextLayers(imageId, layerId) {
+    const entry = page.Mt._overlays.get(imageId);
+    const kids = (entry && entry.root && entry.root.children) || [];
+    return kids.filter((n) => n.dataset && n.dataset.mtLayer === layerId).length;
+  }
+
+  check("own half scene applies", JSON.parse(page.Mt.applySceneJson(ownScene)).ok === true);
+  check("next half scene applies", JSON.parse(page.Mt.applySceneJson(nextScene)).ok === true);
+  const seam = JSON.parse(page.Mt.applySeamSceneJson(JSON.stringify(seamPayload)));
+  check("seam scene applies", seam.ok === true, seam);
+  check("both halves are suppressed right away (no host call needed)",
+    halfTextLayers("mt1", "b0:text") === 0 && halfTextLayers("mt2", "c0:text") === 0,
+    [halfTextLayers("mt1", "b0:text"), halfTextLayers("mt2", "c0:text")]);
+
+  // 「原文 → 译文」重贴：场景重建（cleaned_url 变化 = 不同 signature，强制重建）
+  const reApplied = JSON.stringify({
+    v: 1, image_id: "mt2", cleaned_url: "https://mtlocal.overlay/reapply.jpg",
+    bubbles: [bubble({ id: "c0", x: 10, y: -20, w: 50, h: 25, stitch_overflow: true })]
+  });
+  const rebuilt = JSON.parse(page.Mt.applySceneJson(reApplied));
+  check("re-applied next scene is rebuilt", rebuilt.ok === true && rebuilt.rebuilt === true, rebuilt);
+  check("re-applied half stays suppressed while the seam is alive",
+    halfTextLayers("mt2", "c0:text") === 0, halfTextLayers("mt2", "c0:text"));
+
+  // 接缝失效（两张切片不再相接）→ 两半必须回来（不能因为持续抑制把内容弄丢）
+  second._setRect({ left: 0, top: 1400, width: 400, height: 1000 });
+  JSON.parse(page.Mt.applySeamSceneJson(JSON.stringify(seamPayload)));
+  check("halves come back once the seam is dropped",
+    halfTextLayers("mt1", "b0:text") === 1 && halfTextLayers("mt2", "c0:text") === 1,
+    [halfTextLayers("mt1", "b0:text"), halfTextLayers("mt2", "c0:text")]);
 })();
 
 // ---------------------------------------------------------------------------
@@ -1951,6 +2284,276 @@ const TILTED_POLYGON = [
   check("sliver line-width ratios are discarded, no one-character line",
     guarded && guarded.length === 3 && guarded.every((row) => Array.from(row).length >= 2),
     guarded);
+})();
+
+// ---------------------------------------------------------------------------
+// 省略号不可拆（2026-11-22 用户反馈「省略号太长了，占据了两行」）：
+// 译文「哇……这」在窄框里被浏览器断成「哇 / … / … / 这」单字竖排 —— 连续
+// 省略号必须 ① 在分词层合并成一个断行单元（DP/贪心不再在 … 之间选断点）；
+// ② 内容写入时包 white-space:nowrap（MTBREAK keep-dom-lines 这类「交给浏览器
+// 自然折行」的路径也劈不开它）。
+// ---------------------------------------------------------------------------
+(function ellipsisNeverSplits() {
+  const page = freshPage();
+  const Mt = page.Mt;
+
+  // 1) 分词层：连续省略号合并为一个单元；不相邻的保持独立。
+  const merged = Mt._mergeEllipsisRuns(
+    ["哇", "…", "…", "这"].map((text) => ({ text, sepAfter: "", wordLike: true }))
+  );
+  check("consecutive ellipsis chars merge into one unit",
+    merged.length === 3 && merged[1].text === "……", merged);
+  const apart = Mt._mergeEllipsisRuns(
+    ["…", "哇", "…"].map((text) => ({ text, sepAfter: "", wordLike: true }))
+  );
+  check("non-adjacent ellipsis chars stay separate units", apart.length === 3, apart);
+
+  // 2) 分词器出口（真实 segmenter 与退化路径）都做合并：哇……这 → 3 个单元。
+  const segmented = Mt._segmentTextForBreaking("哇……这");
+  check("segmenter merges the ellipsis run for breaking",
+    segmented.filter((unit) => unit.text === "……").length === 1, segmented);
+
+  // 3) 内容写入：连续省略号的字符之间插 WORD JOINER（U+2060，零宽不可断）——
+  // 两个 … 之间是唯一的断点机会，插一个就够；换行 \n 原样保留。
+  const guarded = Mt._ellipsisGuardedText("哇……这\n好吧？");
+  check("a word joiner is inserted between the ellipsis chars",
+    guarded === "哇…\u2060…这\n好吧？",
+    Array.from(guarded).map((c) => c.charCodeAt(0).toString(16)).join(","));
+  check("plain characters get no joiners",
+    Mt._ellipsisGuardedText("好吧？").indexOf("\u2060") < 0, Mt._ellipsisGuardedText("好吧？"));
+  check("single ellipsis is left alone",
+    Mt._ellipsisGuardedText("嗯…") === "嗯…", Mt._ellipsisGuardedText("嗯…"));
+
+  // 4) 断行结果里省略号不许跨行（合并单元后 DP/贪心都选不出 …｜… 断点）。
+  const units = Array.from("哇……这").map((text) => ({ text, sepAfter: "", wordLike: true }));
+  const mergedUnits = Mt._mergeEllipsisRuns(units);
+  const widths = mergedUnits.map((unit) => Array.from(unit.text).length * 10);
+  const rows = Mt._breakBalancedLines(mergedUnits, widths, 2, 1000);
+  check("balanced break keeps the ellipsis run on one line",
+    rows && rows.length === 2 &&
+      !rows.some((row, index) => index > 0 && row.startsWith("…") && rows[index - 1].endsWith("…")),
+    rows);
+})();
+
+
+// ---------------------------------------------------------------------------
+// §17 倾斜文字的透视变换（2026-11-21，用户「没有倾斜度，也没有透视形变」）
+//
+// ML Kit 逐行 `cornerPoints` 现在会拼成块四边形下发；渲染层把「文字框四角」按
+// 齐次映射贴到四边形上（matrix3d），倾斜 + 透视一起还原。这里验证纯函数：
+// 单应矩阵把源框四角映射到目标四角、角点排序、退化保护。
+// ---------------------------------------------------------------------------
+(function perspectiveQuadTransform() {
+  const page = freshPage();
+  const Mt = page.Mt;
+
+  function srcBox(halfW, halfH) {
+    return [
+      { x: -halfW, y: -halfH },
+      { x: halfW, y: -halfH },
+      { x: halfW, y: halfH },
+      { x: -halfW, y: halfH }
+    ];
+  }
+
+  function applyMatrix3d(matrix3d, point) {
+    const numbers = String(matrix3d).replace(/^matrix3d\(|\)$/g, "").split(",").map(Number);
+    // 列主序：numbers[0..3] 第一列、[4..7] 第二列、[8..11] 第三列、[12..15] 第四列。
+    const w = numbers[3] * point.x + numbers[7] * point.y + numbers[15];
+    const x = numbers[0] * point.x + numbers[4] * point.y + numbers[12];
+    const y = numbers[1] * point.x + numbers[5] * point.y + numbers[13];
+    return { x: x / w, y: y / w };
+  }
+
+  {
+    // 纯旋转 10°：齐次矩阵应把四角准确映射到旋转后的位置。
+    const src = srcBox(100, 60);
+    const theta = 10 * Math.PI / 180;
+    const dst = src.map((p) => ({
+      x: p.x * Math.cos(theta) - p.y * Math.sin(theta),
+      y: p.x * Math.sin(theta) + p.y * Math.cos(theta)
+    }));
+    const matrix = Mt._quadHomographyMatrix(src, dst);
+    check("homography matrix is produced for a rotated quad", !!matrix, matrix);
+    const mapped = applyMatrix3d(matrix, src[1]);
+    check("homography maps the box corner onto the rotated quad corner",
+      Math.abs(mapped.x - dst[1].x) < 0.01 && Math.abs(mapped.y - dst[1].y) < 0.01,
+      { mapped, expected: dst[1] });
+  }
+
+  {
+    // 透视（梯形）：上边窄、下边宽 —— 四个角都必须落到目标上。
+    const src = srcBox(100, 60);
+    const dst = [
+      { x: -70, y: -66 },
+      { x: 70, y: -66 },
+      { x: 100, y: 66 },
+      { x: -100, y: 66 }
+    ];
+    const matrix = Mt._quadHomographyMatrix(src, dst);
+    check("homography matrix is produced for a trapezoid", !!matrix, matrix);
+    const mapped = applyMatrix3d(matrix, src[3]);
+    check("homography maps the bottom-left corner onto the trapezoid corner",
+      Math.abs(mapped.x - dst[3].x) < 0.01 && Math.abs(mapped.y - dst[3].y) < 0.01,
+      { mapped, expected: dst[3] });
+  }
+
+  {
+    // 角点排序：乱序输入也要排成 TL/TR/BR/BL。
+    const ordered = Mt._orderQuadCorners([
+      { x: 10, y: 40 },
+      { x: 90, y: 34 },
+      { x: 94, y: 66 },
+      { x: 14, y: 72 }
+    ]);
+    check("quad corners are ordered TL/TR/BR/BL",
+      ordered && ordered[0].x === 10 && ordered[1].x === 90 &&
+        ordered[2].y === 66 && ordered[3].y === 72,
+      ordered);
+  }
+
+  {
+    // 退化（四点共线）→ 不产生矩阵（调用方回退 rotate）。
+    const src = srcBox(100, 60);
+    const dst = [
+      { x: -100, y: 0 },
+      { x: -30, y: 0 },
+      { x: 30, y: 0 },
+      { x: 100, y: 0 }
+    ];
+    check("degenerate quad yields no matrix", Mt._quadHomographyMatrix(src, dst) === null,
+      Mt._quadHomographyMatrix(src, dst));
+  }
+})();
+
+
+// ---------------------------------------------------------------------------
+// §18 CJK 邻接空白清理（2026-11-22，用户截图「定不久后 海上」「什 么事。」）
+//
+// 译文里的空格是 OCR 行拼接/旧行结构的残留，不是排版指令：两侧都是 CJK 邻接字符
+// （汉字/假名/CJK 标点/全角标点）才删；谚文（韩文）词间空格有语法意义，保留；
+// 拉丁与 CJK 之间（`iOS 版`）保留；`\n` 不动。与 Kotlin CjkJoinerWhitespace 同权重。
+// ---------------------------------------------------------------------------
+(function stripCjkJoinerSpacesSection() {
+  const page = freshPage();
+  const Mt = page.Mt;
+  const strip = Mt._stripCjkJoinerSpaces;
+
+  check("strip removes spaces between han characters",
+    strip("定不久后 海上") === "定不久后海上" && strip("什 么事。") === "什么事。",
+    { a: strip("定不久后 海上"), b: strip("什 么事。") });
+
+  check("strip collapses the full screenshot text",
+    strip("说不定不久后 海上会出什 么事。") === "说不定不久后海上会出什么事。",
+    strip("说不定不久后 海上会出什 么事。"));
+
+  check("strip keeps latin word spaces",
+    strip("hello world") === "hello world", strip("hello world"));
+
+  check("strip keeps latin-cjk boundaries",
+    strip("iOS 版") === "iOS 版" && strip("第 1 章") === "第 1 章" &&
+    strip("iOS 版 试用") === "iOS 版试用",
+    { a: strip("iOS 版"), b: strip("第 1 章"), c: strip("iOS 版 试用") });
+
+  check("strip keeps korean word spaces (hangul is not a cjk neighbor)",
+    strip("안녕 하세요") === "안녕 하세요", strip("안녕 하세요"));
+
+  check("strip removes spaces around kana and cjk punctuation",
+    strip("こんにちは 世界") === "こんにちは世界" &&
+    strip("超越…… 留下深刻印象") === "超越……留下深刻印象",
+    { a: strip("こんにちは 世界"), b: strip("超越…… 留下深刻印象") });
+
+  check("strip collapses nbsp and ideographic space between cjk",
+    strip("你\u00A0好\u3000世界\u202F啊") === "你好世界啊",
+    strip("你\u00A0好\u3000世界\u202F啊"));
+
+  check("strip keeps newlines intact",
+    strip("说不\n定不久后") === "说不\n定不久后", strip("说不\n定不久后"));
+
+  // formatBalancedLines 入口同口径：行拼接空格不参与分词/断行。
+  const measure = (text) => Array.from(text).length * 10;
+  const withSpaces = "一二三四五六 七八九十 一二三四五六七八九十 一二三";
+  const formatted = Mt._formatBalancedLines(withSpaces, 2, 1000, measure);
+  check("formatBalancedLines drops cjk joiner spaces before breaking",
+    formatted !== null && !formatted.includes(" "), formatted);
+})();
+
+
+// ---------------------------------------------------------------------------
+// §19 场景间视觉去重 + 行数崩坏兜底（2026-11-22，用户「小番茄那句有重影」
+// 「省略号没合并、文字框过窄、哇只有一半」）
+//
+// 重影：同一物理气泡被相邻两个分片窗口各建一份渲染（接缝带 + 本图场景），
+// 两份都上屏。渲染层兜底网：场景上屏时与屏上其他场景比对 —— 归一文本相同
+// （或互相包含）且矩形重叠 ≥ 0.55 的气泡不再重复画。
+// 行数崩坏兜底：0.90 档拒绝守行数、且放开行数会撑爆行数（loose 行数 > 原文行数）
+// 时，降档 0.75 再守一次 —— 4 行挤窄框、省略号被 break-word 强拆比字小 15% 难看。
+// ---------------------------------------------------------------------------
+(function sceneDedupAndLineFallback() {
+  const page = freshPage();
+  const Mt = page.Mt;
+
+  // 归一文本：WJ（U+2060）与空白都不参与比较。
+  check("normalized text drops word joiners and whitespace",
+    Mt._normalizedBubbleText("小番茄、玉米和豌\n豆都去哪儿了") ===
+    Mt._normalizedBubbleText("小番茄、玉米和豌\u2060豆都去哪儿了 "),
+    Mt._normalizedBubbleText("小番茄、玉米和豌\u2060豆都去哪儿了 "));
+
+  // 矩形重叠率：完全重叠 = 1；不接触 = 0；包含时按小面积算。
+  const base = { left: 0, top: 0, right: 100, bottom: 50 };
+  check("identical rects overlap fully",
+    Math.abs(Mt._rectOverlapRatio(base, base) - 1) < 1e-9, Mt._rectOverlapRatio(base, base));
+  check("disjoint rects do not overlap",
+    Mt._rectOverlapRatio(base, { left: 200, top: 0, right: 300, bottom: 50 }) === 0,
+    Mt._rectOverlapRatio(base, { left: 200, top: 0, right: 300, bottom: 50 }));
+  check("a slightly shifted copy still counts as overlap",
+    Mt._rectOverlapRatio(base, { left: 10, top: 5, right: 110, bottom: 55 }) > 0.55,
+    Mt._rectOverlapRatio(base, { left: 10, top: 5, right: 110, bottom: 55 }));
+
+  const seamBubble = {
+    sceneId: "seamA|seamB", bubbleId: "b0", isSeam: true,
+    text: Mt._normalizedBubbleText("小番茄、玉米和豌豆都去哪儿了，怎么变成亚马逊了。"),
+    rect: { left: 137, top: 1583, right: 359, bottom: 1784 }
+  };
+  const sliceBubble = {
+    sceneId: "mt21", bubbleId: "b1", isSeam: false,
+    text: Mt._normalizedBubbleText("小番茄、玉米和豌\u2060豆都去哪儿了，怎\n么变成亚马逊了。"),
+    rect: { left: 146, top: 1614, right: 347, bottom: 1751 }
+  };
+  const otherBubble = {
+    sceneId: "mt22", bubbleId: "b0", isSeam: false,
+    text: Mt._normalizedBubbleText("刘成云先生好像没给过奇怪的种子，"),
+    rect: { left: 40, top: 2182, right: 247, bottom: 2285 }
+  };
+
+  check("seam band vs slice copy of the same bubble is a duplicate",
+    Mt._findDuplicateLiveBubble(sliceBubble.text, sliceBubble.rect, [seamBubble]) === seamBubble,
+    Mt._findDuplicateLiveBubble(sliceBubble.text, sliceBubble.rect, [seamBubble]));
+  check("an unrelated bubble is not a duplicate",
+    Mt._findDuplicateLiveBubble(otherBubble.text, otherBubble.rect, [seamBubble]) === null,
+    Mt._findDuplicateLiveBubble(otherBubble.text, otherBubble.rect, [seamBubble]));
+  check("same text at a different position is not a duplicate",
+    Mt._findDuplicateLiveBubble(seamBubble.text, otherBubble.rect, [seamBubble]) === null,
+    Mt._findDuplicateLiveBubble(seamBubble.text, otherBubble.rect, [seamBubble]));
+  check("empty text never matches",
+    Mt._findDuplicateLiveBubble("", seamBubble.rect, [seamBubble]) === null,
+    Mt._findDuplicateLiveBubble("", seamBubble.rect, [seamBubble]));
+
+  // 行数崩坏兜底：0.90 档拒绝 + 放开会撑爆行数 → 0.75 档仍守；不满足时维持原判。
+  const keep = Mt._keepStrictLineCountWithFallback;
+  check("fallback ratio is 0.75", Mt._lineKeepFallbackRatio() === 0.75, Mt._lineKeepFallbackRatio());
+  check("strict at or above 0.90 keeps lines as before",
+    keep(23, 24.9, false, false) === true, keep(23, 24.9, false, false));
+  check("strict below 0.90 without line blowup still gives up lines",
+    keep(21, 24.9, false, false) === false, keep(21, 24.9, false, false));
+  check("strict below 0.90 but line count would blow up falls back to 0.75",
+    keep(20.8, 24.9, false, true) === true, keep(20.8, 24.9, false, true));
+  check("fallback still refuses a tiny strict font",
+    keep(15, 24.9, false, true) === false, keep(15, 24.9, false, true));
+  check("fallback applies to short translations too",
+    keep(19, 24.9, true, true) === true, keep(19, 24.9, true, true));
+  check("zero strict never keeps lines",
+    keep(0, 24.9, false, true) === false, keep(0, 24.9, false, true));
 })();
 
 

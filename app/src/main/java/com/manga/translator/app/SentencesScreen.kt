@@ -75,7 +75,7 @@ import java.util.Locale
  * **看到的和生效的是同一份数据**。
  *
  * 「按句 / 按页」只是同一份数据两种聚合方式，不是两套存储：
- * - 按句：一行一句，带来源 / 时间 / 命中次数；
+ * - 按句：一行一句，带来源 / 时间；
  * - 按页：一页一张卡片，组头写「站点名（没有就写第 N 页）· 句数 · 时间」。
  */
 
@@ -126,14 +126,12 @@ private fun metaLine(
         if (occurrence.lastSeenAtMs > 0L) {
             parts += "本页最近 ${relativeTime(occurrence.lastSeenAtMs)}"
         }
-        if (occurrence.hitCount > 0) parts += "本页命中 ${occurrence.hitCount} 次"
     } else {
         if (entry.createdAtMs > 0L) parts += "首次 ${formatHistoryShortTime(entry.createdAtMs)}"
         val last = maxOf(entry.lastHitAtMs, entry.createdAtMs)
         if (last > 0L && last != entry.createdAtMs) {
             parts += "最近 ${relativeTime(last)}"
         }
-        if (entry.hitCount > 0) parts += "命中 ${entry.hitCount} 次"
     }
     parts += "${langLabel(entry.sourceLanguage)} → ${langLabel(entry.targetLanguage)}"
     return parts.joinToString(" · ")
@@ -475,7 +473,6 @@ fun SentencesScreen(
                             PageGroupHeader(
                                 sourceLabel = historySourceLabel(group.label, group.pageHash),
                                 groupLastSeenAtMs = group.lastSeenAtMs,
-                                hitCount = group.hitCount,
                                 count = group.sentenceCount,
                                 collapsed = collapsed,
                                 allSelected = allInPageSelected,
@@ -594,7 +591,6 @@ fun SentencesScreen(
             pageHash = group.pageHash,
             pageInfo = ServiceLocator.translationPageRepository.find(group.pageHash),
             sentenceCount = group.sentenceCount,
-            hitCount = group.hitCount,
             firstSeenAtMs = group.firstSeenAtMs,
             lastSeenAtMs = group.lastSeenAtMs,
             hasSnapshot = ServiceLocator.pageSnapshotRepository.find(group.pageHash) != null,
@@ -648,7 +644,6 @@ fun SentencesScreen(
 private fun PageGroupHeader(
     sourceLabel: String,
     groupLastSeenAtMs: Long,
-    hitCount: Int,
     count: Int,
     collapsed: Boolean,
     allSelected: Boolean,
@@ -695,8 +690,6 @@ private fun PageGroupHeader(
             historyTranslateEngineShortLabel(info.translateEngine)
                 .takeIf { it != "未知" }
                 ?.let { add(it) }
-        } else if (hitCount > 0) {
-            add("来源命中 $hitCount 次")
         }
         if (visionFallback) add("多模态重读")
     }.joinToString(" · ")
@@ -1151,7 +1144,6 @@ private fun SentenceEditDialog(
                     "最近命中",
                     if (entry.lastHitAtMs > 0L) formatHistoryTime(entry.lastHitAtMs) else "还没有命中过"
                 )
-                SentenceDetailLine("命中次数", "${entry.hitCount} 次")
                 SentenceDetailLine("术语", historyGlossaryState(entry))
                 Text(
                     text = "来源（同一句在多页出现时会全部列出）",

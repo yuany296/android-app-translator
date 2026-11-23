@@ -67,8 +67,17 @@ object TextTiltEstimator {
      * 只拿角度去旋转 OCR 的**轴对齐框**，得到的四边形是那个 AABB 的旋转结果；
      * 而斜排文字的 AABB 本来就比字形宽得多（AABB 宽度 = 字宽·cosθ + 字高·sinθ），
      * 转出来自然又宽又偏。最小面积外接矩形贴着的才是字形本身。
+     *
+     * @param minAbsDeg 最小角度闸。默认 [MIN_ABS_DEG]（「值得为它转吗」）；
+     *   逐行四边形拼接（[TextQuadGeometry.mergeLineQuads] 的输入）需要**允许水平**
+     *   —— 透视下最平的那行可能只有 2~3°，被默认闸拒掉会让整块梯形拼不出来（2026-11-21）。
      */
-    fun estimateRectFromLuma(luma: IntArray, width: Int, height: Int): TiltEstimate? {
+    fun estimateRectFromLuma(
+        luma: IntArray,
+        width: Int,
+        height: Int,
+        minAbsDeg: Float = MIN_ABS_DEG
+    ): TiltEstimate? {
         if (width < 4 || height < 4 || luma.size < width * height) return null
         val total = width * height
         val threshold = otsu(luma, width, height)
@@ -113,7 +122,7 @@ object TextTiltEstimator {
         while (angle > 90.0) angle -= 180.0
         while (angle <= -90.0) angle += 180.0
         val magnitude = abs(angle)
-        if (magnitude < MIN_ABS_DEG || magnitude > MAX_ABS_DEG) return null
+        if (magnitude < minAbsDeg || magnitude > MAX_ABS_DEG) return null
         return TiltEstimate(angle.toFloat(), rect.corners())
     }
 
@@ -137,7 +146,8 @@ object TextTiltEstimator {
         left: Int,
         top: Int,
         right: Int,
-        bottom: Int
+        bottom: Int,
+        minAbsDeg: Float = MIN_ABS_DEG
     ): TiltEstimate? {
         if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return null
         val l = left.coerceIn(0, bitmap.width - 1)
@@ -157,7 +167,7 @@ object TextTiltEstimator {
             val blue = pixel and 0xFF
             luma[i] = (red * 299 + green * 587 + blue * 114) / 1000
         }
-        return estimateRectFromLuma(luma, w, h)
+        return estimateRectFromLuma(luma, w, h, minAbsDeg)
     }
 
     /**

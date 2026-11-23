@@ -1,6 +1,10 @@
 package com.manga.translator.app
 
 import com.manga.translator.translate.Bubble
+import com.manga.translator.translate.QuadPoint
+import com.manga.translator.translate.TextLayoutMetrics
+import com.manga.translator.translate.TextQuadGeometry
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -792,6 +796,19 @@ private fun clipDetection(
         else -> clippedContent
     }
     val visibleRatio = (outer.height / max(detection.outer.height, 1f)).coerceIn(0f, 1f)
+    // 逐行框：只留**可见区内**的行（框是裁剪前整块的百分比框，中心落在限制区间内即可）。
+    // 行数以留下的框为准（见下），两者同源 —— 否则行数按比例折算、行框留着整块的条数，
+    // 下游就会拿「4 行」去配「2 条框」：字号量偏、盖板只盖住一半行 → 行尾露原文。
+    val visibleLineBoxes = detection.bubble.lineBoxes
+        ?.filter { it.size >= 4 }
+        ?.filter { box ->
+            val centerY = (box[1] + box[3]) / 2f
+            centerY >= topLimit / canvasHeight.toFloat() * 100f &&
+                centerY <= bottomLimit / canvasHeight.toFloat() * 100f
+        }
+        ?.takeIf { it.isNotEmpty() }
+    val clippedLines = visibleLineBoxes?.size
+        ?: maxOf(1, (detection.bubble.sourceLineCount * visibleRatio).roundToInt())
     val bubble = detection.bubble.copy(
         x = percent(outer.left, canvasWidth),
         y = percent(outer.top, canvasHeight),
@@ -802,7 +819,9 @@ private fun clipDetection(
         contentW = percent(content.width, canvasWidth),
         contentH = percent(content.height, canvasHeight),
         // 行数按可见比例折算：裁掉一半还留 3 行 → 「原文字高 = 框高 ÷ 3」会把字高估小一半。
-        sourceLineCount = maxOf(1, (detection.bubble.sourceLineCount * visibleRatio).roundToInt())
+        sourceLineCount = clippedLines,
+        // 单行不留逐行框（块框本身就是行框），见 `PaddleOcrBlockMerger.rowLineBoxes`。
+        lineBoxes = visibleLineBoxes?.takeIf { it.size >= 2 }
     )
     return SeamDetection(bubble, outer, content, detection.container)
 }
@@ -958,6 +977,20 @@ private fun mergeDetections(
     val text = listOf(upper.bubble.originalText.trim(), lower.bubble.originalText.trim())
         .filter { it.isNotEmpty() }
         .joinToString(" ")
+    // 逐行框（2026-11-21）：两半的行框拼起来（按 top 排序、同一行去重取并集）。
+    // 不带出来就只能拿「块高 ÷ 行数」当字高 —— 行距被算进字高，译文比原文大 1/4~1/3
+    // （模拟器实测 4 行泡：原文 ~22px、译文 29.4px）。两半边行数对不上时整组丢弃，
+    // 宁可粗一点，也不要「行数按相加、行框只有一半」的半套数据。
+    val mergedLineBoxes = mergePairLineBoxes(upper.bubble, lower.bubble)
+    // 译文四边形（2026-11-22，用户「倾斜文本最后一行斜度不对」）：两半的四边形拼成
+    // 「上半顶边 + 下半底边」的一个梯形。原来只继承上半的（`copy` 原样带走）——
+    // 整块文本跨两半，底边却停在上半的最后一行，末行倾角跟着上半走。
+    val mergedPolygon = mergePairPolygons(
+        upper = upper.bubble.polygon,
+        lower = lower.bubble.polygon,
+        canvasWidth = canvasWidth,
+        canvasHeight = canvasHeight
+    )
     return upper.bubble.copy(
         x = percent(outer.left, canvasWidth),
         y = percent(outer.top, canvasHeight),
@@ -970,9 +1003,64 @@ private fun mergeDetections(
         contentY = percent(content.top, canvasHeight),
         contentW = percent(content.width, canvasWidth),
         contentH = percent(content.height, canvasHeight),
-        // 被切开的通常是同一行：两半行数相同 → 取较大者，别相加（相加会把原字高估成一半）
-        sourceLineCount = maxOf(upper.bubble.sourceLineCount, lower.bubble.sourceLineCount)
+        // 被切开的通常是同一行：两半行数相同 → 取较大者，别相加（相加会把原字高估成一半）。
+        // 有逐行框时以**实际行框数**为准（去重后就是真实行数）。
+        sourceLineCount = mergedLineBoxes?.size
+            ?: maxOf(upper.bubble.sourceLineCount, lower.bubble.sourceLineCount),
+        lineBoxes = mergedLineBoxes,
+        polygon = mergedPolygon
     )
+}
+
+/**
+ * 两半的逐行框拼成一个列表（2026-11-21）。
+ *
+ * - 任一半没有行框 / 行框数对不上它自己的行数 → null（退回老路径）；
+ * - 两半都取到后按 `top` 排序，**中心距 < 0.55×行高**的视为同一行（接缝重叠区会把同一行
+ *   报两次），取并集；其余按顺序保留；
+ * - 结果少于 2 行 → null：单行气泡的块框本身就是行框，多带一条只会进「墨迹收紧」，
+ *   而 Paddle 的四边形已经贴字形，再收一次会切掉字缘（模拟器实测行尾露残字）。
+ */
+private fun mergePairLineBoxes(upper: Bubble, lower: Bubble): List<FloatArray>? {
+    val upperBoxes = upper.lineBoxes ?: return null
+    val lowerBoxes = lower.lineBoxes ?: return null
+    if (upperBoxes.size != upper.sourceLineCount.coerceAtLeast(1)) return null
+    if (lowerBoxes.size != lower.sourceLineCount.coerceAtLeast(1)) return null
+    val merged = TextLayoutMetrics.dedupeLineBoxes(upperBoxes + lowerBoxes, vertical = false)
+    return merged.takeIf { it.size >= 2 }
+}
+
+/**
+ * 两半的**译文四边形**合并（2026-11-22）。
+ *
+ * 上半的四边形（Paddle 逐行梯形 / 旋转矩形）只覆盖上半的行，下半同理；接缝合并后
+ * 整块文本跨两半，四边形原来却只继承上半的 —— 渲染层拿「上半的底边」当整块底边，
+ * 末行倾角跟着上半走（真机匾额实测：末行真值 7.25°，下发底边 8.5°，末行肉眼可见偏平）。
+ *
+ * 两半都有四边形 → 像素空间里拼成「上半顶边 + 下半底边」的梯形
+ * （[TextQuadGeometry.mergeLineQuads]，百分比空间 x/y 尺度不同，方向角会失真，必须先还原像素）；
+ * 只有一半有 → 透传那一半；都没有 → null（下游走轴对齐 / 墨迹重估的老路径）。
+ */
+private fun mergePairPolygons(
+    upper: List<QuadPoint>?,
+    lower: List<QuadPoint>?,
+    canvasWidth: Int,
+    canvasHeight: Int
+): List<QuadPoint>? {
+    if (upper == null && lower == null) return null
+    if (upper == null) return lower
+    if (lower == null) return upper
+    if (canvasWidth <= 0 || canvasHeight <= 0) return null
+    fun toPx(points: List<QuadPoint>): List<QuadPoint> = points.map {
+        QuadPoint(it.x / 100f * canvasWidth, it.y / 100f * canvasHeight)
+    }
+    val merged = TextQuadGeometry.mergeLineQuads(listOf(toPx(upper), toPx(lower))) ?: return null
+    return merged.map {
+        QuadPoint(
+            (it.x / canvasWidth * 100f).coerceIn(-100f, 200f),
+            (it.y / canvasHeight * 100f).coerceIn(-100f, 200f)
+        )
+    }
 }
 
 private fun boxOf(bubble: Bubble, canvasWidth: Int, canvasHeight: Int): SeamBox {

@@ -2,6 +2,7 @@ package com.manga.translator.app
 
 import com.manga.translator.translate.Bubble
 import com.manga.translator.translate.TextBlock
+import com.manga.translator.translate.TextLayoutMetrics
 import com.manga.translator.translate.TextLineGeometry
 
 /**
@@ -199,12 +200,14 @@ internal object SeamBubbleTailMerger {
         maxOf(a[3], b[3])
     )
 
-    /** 逐行框都有且行数对得上才合并（按 top 排序）；否则退回 null（渲染层走「框 ÷ 行数」老路径）。 */
+    /** 逐行框都有且行数对得上才合并（按视觉行去重）；否则退回 null（渲染层走「框 ÷ 行数」老路径）。 */
     private fun mergeLineBoxes(upper: Bubble, lower: Bubble): List<FloatArray>? {
         val upperBoxes = upper.lineBoxes ?: return null
         val lowerBoxes = lower.lineBoxes ?: return null
         if (upperBoxes.size != upper.sourceLineCount.coerceAtLeast(1)) return null
         if (lowerBoxes.size != lower.sourceLineCount.coerceAtLeast(1)) return null
-        return (upperBoxes + lowerBoxes).sortedBy { it[1] }
+        // 接缝重叠区会把同一行报两次：去重后再下发，行数才能和行框条数保持一致。
+        val merged = TextLayoutMetrics.dedupeLineBoxes(upperBoxes + lowerBoxes, vertical = false)
+        return merged.takeIf { it.size >= 2 }
     }
 }

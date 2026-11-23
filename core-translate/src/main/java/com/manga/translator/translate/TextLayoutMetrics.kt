@@ -20,6 +20,49 @@ object TextLayoutMetrics {
     private const val SAME_LINE_OVERLAP = 0.45f
     private const val SAME_LINE_CENTER_RATIO = 0.55f
 
+    /**
+     * 逐行框**按视觉行去重**（2026-11-21，Paddle 逐行框接入时新增）。
+     *
+     * 为什么需要：一个气泡的文字常常被切成多块（Paddle 同一行分两段、ML Kit 分块、
+     * 接缝重叠区把同一行报两次），各块都带自己的逐行框。直接摊平会有两个问题：
+     * 1. **行框数 ≠ 行数** —— 下游「行高中位数」「字形区 = 行框并集」「盖板」都按这几条算，
+     *    行数却按视觉行算（`countVisualLines`）→ 两边对不上：字号量偏、盖板只盖住部分行，
+     *    其余行的字从盖板两侧露出来（模拟器实测 4 行泡只拿到 2 行框，行尾露韩文）；
+     * 2. 同一行的两条框重复计入 → 行高中位数被拉低、行距比失真。
+     *
+     * 判据与 [countVisualLines] 同口径：**中心距 < 0.55×行高 = 同一行**，取并集；
+     * 竖排按列宽（横坐标）比较。返回**自上而下**（竖排右→左）有序的列表。
+     */
+    fun dedupeLineBoxes(lineBoxes: List<FloatArray>, vertical: Boolean): List<FloatArray> {
+        val usable = lineBoxes.filter { it.size >= 4 }
+            .sortedBy { if (vertical) -it[2] else it[1] }
+        if (usable.size <= 1) return usable
+        val out = mutableListOf<FloatArray>()
+        for (box in usable) {
+            val last = out.lastOrNull()
+            if (last != null) {
+                val thickness = if (vertical) {
+                    max(last[2] - last[0], box[2] - box[0])
+                } else {
+                    max(last[3] - last[1], box[3] - box[1])
+                }
+                val centerA = if (vertical) (last[0] + last[2]) / 2f else (last[1] + last[3]) / 2f
+                val centerB = if (vertical) (box[0] + box[2]) / 2f else (box[1] + box[3]) / 2f
+                if (abs(centerA - centerB) < thickness * SAME_LINE_CENTER_RATIO) {
+                    out[out.size - 1] = floatArrayOf(
+                        min(last[0], box[0]),
+                        min(last[1], box[1]),
+                        max(last[2], box[2]),
+                        max(last[3], box[3])
+                    )
+                    continue
+                }
+            }
+            out += box
+        }
+        return out
+    }
+
     /** 排版框外扩：默认每侧各扩 15%（内容框 → 至多 1.3 倍），但不得侵入气泡描边 [OUTER_INSET_RATIO]。 */
     const val LAYOUT_GROW_RATIO = 0.30f
     const val LAYOUT_OUTER_INSET_RATIO = 0.04f

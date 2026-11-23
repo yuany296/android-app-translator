@@ -238,6 +238,8 @@ internal object MlKitDetachedClusterSplitter {
             lineCount = lineBoxes.size.coerceAtLeast(1),
             lineBoxes = lineBoxes,
             elements = group,
+            // 拆出来的子块只覆盖部分元素，源块的四边形不再成立（2026-11-21）。
+            polygon = null,
             splitGroupId = groupId
         )
     }
