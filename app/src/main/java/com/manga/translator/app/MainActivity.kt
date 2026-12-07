@@ -750,6 +750,38 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onExtractTerms = { targets ->
                                         scope.launch { runTermExtraction(targets, toast = ::toast) }
+                                    },
+                                    onReplace = { query, replacement ->
+                                        scope.launch {
+                                            val result = withContext(Dispatchers.IO) {
+                                                ServiceLocator.sentenceTranslationRepository
+                                                    .replaceInTranslations(query, replacement)
+                                            }
+                                            refreshSentences()
+                                            toast(
+                                                when {
+                                                    result.changed > 0 -> {
+                                                        val skipNote =
+                                                            if (result.skipped > 0) {
+                                                                " · ${result.skipped} 句替换后为空已跳过"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        "已替换 ${result.changed} 句 · " +
+                                                            "以后遇到都用新译文$skipNote"
+                                                    }
+                                                    result.skipped > 0 ->
+                                                        "没有可替换的句子" +
+                                                            "（${result.skipped} 句替换后为空已跳过）"
+                                                    else -> "没有译文包含「$query」"
+                                                }
+                                            )
+                                            Log.i(
+                                                TAG,
+                                                "sentence_replace done query_len=${query.length} " +
+                                                    "changed=${result.changed} skipped=${result.skipped}"
+                                            )
+                                        }
                                     }
                                 )
                             }

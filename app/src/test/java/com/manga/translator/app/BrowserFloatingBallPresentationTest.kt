@@ -70,21 +70,31 @@ class BrowserFloatingBallPresentationTest {
 
     @Test
     fun webpageIdle_hasNoBadge() {
-        val p = BrowserFloatingBallPresentation.webpage(busy = false, applied = false)
+        val p = BrowserFloatingBallPresentation.webpage(busy = false, running = false, applied = false)
         assertNull(p.badge)
         assertFalse(p.spinner)
     }
 
     @Test
     fun webpageBusy_showsSpinnerOnly() {
-        val p = BrowserFloatingBallPresentation.webpage(busy = true, applied = true)
+        val p = BrowserFloatingBallPresentation.webpage(busy = true, running = false, applied = true)
         assertTrue(p.spinner)
         assertNull(p.badge)
     }
 
     @Test
+    fun webpageRunning_showsRingAndStopBadge() {
+        // 连续翻译会话运行中（2026-12-03）：与漫画球运行中同一套视觉 —— 红圈 + 停止角标，
+        // 点球停止。已翻译的绿对勾在停止之后才露出来。
+        val p = BrowserFloatingBallPresentation.webpage(busy = false, running = true, applied = true)
+        assertEquals(BrowserBallBadge.STOP, p.badge)
+        assertTrue(p.runningRing)
+        assertFalse(p.spinner)
+    }
+
+    @Test
     fun webpageApplied_showsCheckBadge() {
-        val p = BrowserFloatingBallPresentation.webpage(busy = false, applied = true)
+        val p = BrowserFloatingBallPresentation.webpage(busy = false, running = false, applied = true)
         assertEquals(BrowserBallBadge.CHECK, p.badge)
         assertFalse(p.spinner)
     }

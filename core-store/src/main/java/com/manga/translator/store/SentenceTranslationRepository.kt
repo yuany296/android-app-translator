@@ -137,6 +137,24 @@ data class SentenceCacheLookup(
     }
 }
 
+/** 「查找并替换译文」的总量结果（2026-12-06）：给调用方 toast 用。 */
+data class SentenceReplaceResult(
+    /** 实际改写并落盘的句子数。 */
+    val changed: Int,
+    /** 命中但替换后整句为空、被跳过的句子数（旧译文原样保留）。 */
+    val skipped: Int
+)
+
+/** 单条句子在查找替换里的判决（纯函数 [SentenceTranslationRepository.replacedTranslation] 的返回）。 */
+internal sealed interface SentenceReplaceOutcome {
+    /** 命中且改出了新译文。 */
+    data class Updated(val entry: SentenceTranslation) : SentenceReplaceOutcome
+    /** 没命中，或替换前后译文一模一样（no-op）。 */
+    data object NotMatched : SentenceReplaceOutcome
+    /** 命中但替换后归一化为空 —— 宁可留着旧译文也不能存一条空句。 */
+    data object BlankResult : SentenceReplaceOutcome
+}
+
 /**
  * 句子级翻译缓存：原文 -> 译文 一一对应，按（源语言, 目标语言）隔离。
  * 不依赖截图/页码，同一句原文只要源语言与目标语言一致即可命中。
@@ -421,6 +439,42 @@ class SentenceTranslationRepository(context: Context) {
             )
             persist()
             return true
+        }
+    }
+
+    /**
+     * 查找替换（2026-12-06）：把全部译文里出现的 [query] 换成 [replacement]。
+     *
+     * 口径和界面搜索一致：只匹配**译文**、不区分大小写、按字面替换（不是正则）。
+     * 每条改过的句子和手工改译文同一待遇 —— `glossaryFingerprint` 落 `manual`，
+     * 以后术语表再变也不会覆盖它；命中统计与来源保持不变。
+     *
+     * 替换后整句归一化（去首尾空白 + 压缩空白）会变空的句子**跳过不改**：
+     * 空译文等于没翻，留着旧译文还能看（数量记进 [SentenceReplaceResult.skipped]）。
+     *
+     * 全量只落盘一次；返回改动 / 跳过条数，给调用方 toast 用。
+     */
+    fun replaceInTranslations(query: String, replacement: String): SentenceReplaceResult {
+        if (query.isBlank()) return SentenceReplaceResult(0, 0)
+        synchronized(lock) {
+            ensureLoaded()
+            var changed = 0
+            var skipped = 0
+            for ((key, entry) in index) {
+                when (val outcome = replacedTranslation(entry, query, replacement)) {
+                    is SentenceReplaceOutcome.Updated -> {
+                        // 只换值不动键：原文是缓存键，改译文不影响 exact/compact 索引。
+                        index[key] = outcome.entry
+                        changed += 1
+                    }
+                    SentenceReplaceOutcome.BlankResult -> skipped += 1
+                    SentenceReplaceOutcome.NotMatched -> Unit
+                }
+            }
+            if (changed > 0) {
+                persist()
+            }
+            return SentenceReplaceResult(changed, skipped)
         }
     }
 
@@ -759,6 +813,38 @@ class SentenceTranslationRepository(context: Context) {
                     matchKind = MATCH_KIND_NEW,
                     hit = false,
                     firstSeenFallback = snapshot.timestampMs
+                )
+            )
+        }
+
+        /**
+         * 单条句子的查找替换判决（纯函数，便于单测；2026-12-06）。
+         *
+         * 口径与界面搜索一致：只匹配**译文**、不区分大小写、按字面替换（不是正则，
+         * `替换为` 里带 `.` `*` 也不会被解释）。改写走 `copy`：命中统计 / 来源列表 /
+         * 时间字段全部保留，`glossaryFingerprint` 落 [MANUAL_FINGERPRINT] —— 用户指定的
+         * 译文是最终答案，以后术语表再变也不覆盖（与单句手工改译同一待遇）。
+         *
+         * 原文一律不动：它是缓存的键，动了就不再是「同一句」。
+         */
+        internal fun replacedTranslation(
+            entry: SentenceTranslation,
+            query: String,
+            replacement: String
+        ): SentenceReplaceOutcome {
+            val q = query.trim()
+            if (q.isEmpty()) return SentenceReplaceOutcome.NotMatched
+            if (!entry.translatedText.contains(q, ignoreCase = true)) {
+                return SentenceReplaceOutcome.NotMatched
+            }
+            val replaced = entry.translatedText.replace(q, replacement, ignoreCase = true)
+            val normalized = replaced.trim().replace(Regex("\\s+"), " ")
+            if (normalized.isEmpty()) return SentenceReplaceOutcome.BlankResult
+            if (normalized == entry.translatedText) return SentenceReplaceOutcome.NotMatched
+            return SentenceReplaceOutcome.Updated(
+                entry.copy(
+                    translatedText = normalized,
+                    glossaryFingerprint = MANUAL_FINGERPRINT
                 )
             )
         }

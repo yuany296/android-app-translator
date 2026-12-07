@@ -48,11 +48,13 @@ object BrowserFloatingBallPresentation {
     }
 
     /**
-     * 网页文字球：忙碌优先（只转圈），其次已翻译（绿对勾），否则空闲。
+     * 网页文字球：忙碌优先（只转圈），其次连续会话运行中（红圈+停止角标，对齐漫画球），
+     * 再次已翻译（绿对勾），否则空闲。
      * 网页文字没有「不可用」态 —— 没有文字的页面由状态行给出原因，球本身不置灰。
      */
-    fun webpage(busy: Boolean, applied: Boolean): BrowserBallPresentation = when {
+    fun webpage(busy: Boolean, running: Boolean, applied: Boolean): BrowserBallPresentation = when {
         busy -> BrowserBallPresentation(spinner = true)
+        running -> BrowserBallPresentation(badge = BrowserBallBadge.STOP, runningRing = true)
         applied -> BrowserBallPresentation(badge = BrowserBallBadge.CHECK)
         else -> BrowserBallPresentation()
     }

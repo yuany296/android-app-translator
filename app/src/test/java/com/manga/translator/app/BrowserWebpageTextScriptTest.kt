@@ -82,4 +82,32 @@ class BrowserWebpageTextScriptTest {
         assertTrue(BrowserWebpageTextScript.installJs().contains("CREATE-TREE-WALKER".lowercase()) ||
             BrowserWebpageTextScript.installJs().contains("createTreeWalker"))
     }
+
+    @Test
+    fun installScriptIsIncrementalAndHasReset() {
+        // 2026-12-03 连续会话：collect 必须是增量的（已注册节点用 seen/WeakSet 短路），
+        // 预算按「本次新收集条数」而不是注册表总量；reset() 清空注册表 + seen。
+        val install = BrowserWebpageTextScript.installJs()
+        assertTrue(install.contains("seen"))
+        assertTrue(install.contains("WeakSet"))
+        assertTrue(install.contains("state.seen.has(node)"))
+        // 预算判据：walker 循环里比较的是 items.length（本次新收集），不是 state.nodes.length。
+        assertTrue(install.contains("items.length < limit"))
+        assertTrue(install.contains("reset: function"))
+        assertTrue(BrowserWebpageTextScript.resetJs().contains("__mtWebpageText.reset()"))
+    }
+
+    @Test
+    fun installScriptHasInlineLoadingMarkers() {
+        // 2026-12-04 文字旁转圈 loading：只走 CSSOM + element.animate（不写 <style>，
+        // 严格 CSP 站点也能转）；apply/restore 都要摘转圈，clearLoading 兜底清扫。
+        val install = BrowserWebpageTextScript.installJs()
+        assertTrue(install.contains("setLoading: function"))
+        assertTrue(install.contains("clearLoading: function"))
+        assertTrue(install.contains("data-mt-loading"))
+        assertTrue(install.contains("el.animate"))
+        assertTrue(install.contains("dropSpinner(rec)"))
+        assertTrue(BrowserWebpageTextScript.setLoadingJs(listOf(1, 2)).contains("__mtWebpageText.setLoading("))
+        assertTrue(BrowserWebpageTextScript.clearLoadingJs().contains("__mtWebpageText.clearLoading()"))
+    }
 }

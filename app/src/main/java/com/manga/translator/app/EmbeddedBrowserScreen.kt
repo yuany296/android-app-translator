@@ -184,6 +184,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
@@ -1116,8 +1117,20 @@ private class TranslationSession {
     var token: Int = 0
 }
 
+/** 网页文字「连续翻译会话」的停止凭据：与 [TranslationSession] 同一套协作式停止（token，不 cancel）。 */
+private class WebpageTextSession {
+    var job: Job? = null
+    var token: Int = 0
+}
+
 private const val TAG = "EmbeddedBrowser"
 private const val IDLE_POLL_INTERVAL_MS = 1200L
+
+/** 网页文字连续会话的轮询间隔：无新内容时只是一次便宜的增量 collect，取比漫画轮询稍长的节奏。 */
+private const val WEBPAGE_TEXT_POLL_INTERVAL_MS = 2000L
+
+/** 连续多少轮 pass 抛异常才放弃会话（WebView 销毁/页面异常时不无限空转刷日志）。 */
+private const val WEBPAGE_TEXT_MAX_CONSECUTIVE_FAILURES = 3
 
 /**
  * 「阅读位置优先」调度的锚点比例（2026-10-15）：视口高度 35% 处为「正在读的位置」，
@@ -1171,10 +1184,30 @@ private const val MAX_ATTEMPTS_PER_IMAGE = 5
 /**
  * 「当前扫到的最后一张」等下一页出现的轮询次数（懒加载阅读器）。
  *
- * 每轮轮询约 1.2s，3 轮 ≈ 3.6s 的等待：换成「下一页出现后再处理这一张」，
+ * 每轮步长 [NEXT_PAGE_WAIT_STEP_MS]：换成「下一页出现后再处理这一张」，
  * 跨缝链路才有下条带可用（真机 Lezhin 实测 `botH=0` 时整条跨缝处理都不生效）。
+ * 2026-12-06 从 6 提到 9（总窗 ~6.3s）：真机实测下一张在上一张成为「最后一张」后
+ * 5s 左右才进扫描列表（用户连续滚动 + 懒加载追赶），6 轮（4.2s）差一点没等到。
+ * 章节末尾用户真停下时由「连续静止 2 轮」提前放弃，不会白等满窗。
  */
-private const val NEXT_PAGE_WAIT_ROUNDS = 6
+private const val NEXT_PAGE_WAIT_ROUNDS = 9
+
+/**
+ * 滚动静止多少**连续**轮才断定「用户真的停住了」并放弃等下一页（2026-12-06）。
+ *
+ * 1 轮就放弃的代价：读图时的短停顿（看一眼台词 <1s）极常见，恰好在最后一张上停顿
+ * 一次就会带着 `botH=0` 开翻。2 轮（~1.4s）只在章节末尾多花一轮，换取跨缝链路
+ * 大幅少走「迟到补带」的兜底。
+ */
+private const val NEXT_PAGE_STILL_GIVE_UP_ROUNDS = 2
+
+/**
+ * 「下一张图的位图」取失败时的重试等待轮数（2026-12-06）。
+ *
+ * 元素在 DOM 里但像素取不到（blob/canvas 未渲染完、下载抖动）时，重试几轮再放弃；
+ * 一直失败才带着 `botH=0` 开翻（迟补带兜底）。总窗 = 步长 × 本值 ≈ 2.1s。
+ */
+private const val NEXT_BITMAP_WAIT_ROUNDS = 3
 
 /**
  * 已渲染场景缓存上限（每个场景几 KB，防长章节无限增长；整图 PNG 由内存仓 96MB 上限管着）。
@@ -1378,6 +1411,12 @@ fun EmbeddedBrowserScreen(
     // 网页文字翻译（2026-10-14）：与漫画图链路独立 —— 只翻译 DOM 文本节点。
     var webpageTextBusy by remember { mutableStateOf(false) }
     var webpageTextApplied by remember { mutableStateOf(false) }
+    // 网页文字「连续翻译会话」（2026-12-03 用户：「不希望老是要点网页翻译的那个按钮」）：
+    // 点一次球 = 开会话；当前页翻完后，跳转新页面、SPA 站内切页、滚动懒加载出新内容
+    // 都由轮询自动续翻；再点一次球 = 停止（译文保留）。停止凭据与漫画会话同一套：
+    // token 一变，循环在下一轮检查时自己退出，**绝不 cancel**（ART 断言崩溃）。
+    var webpageTextSessionRunning by remember { mutableStateOf(false) }
+    val webpageTextSession = remember { WebpageTextSession() }
     // 站点适配（2026-09-30，默认开）：按当前站点套用取图规则；关 = 只跑通用层。
     var siteAdapterOn by remember { mutableStateOf(settingsRepository.isBrowserSiteAdapterEnabled()) }
     var disabledSites by remember { mutableStateOf(settingsRepository.browserDisabledSiteAdapters()) }
@@ -1702,6 +1741,21 @@ fun EmbeddedBrowserScreen(
                             }
                             pageLanguageLocked = false
                         }
+                        // 网页文字连续会话在跑：清空注册表，让下一轮 pass 把新视图的所有文本
+                        // 重新收集重翻（句级缓存命中，页头页脚这类重复文案秒回）。
+                        // 必须放在 restore 之后（restore 按注册表回写原文，先清就恢复不了），
+                        // 且**不限** hadWebpageText —— 上一页即使因「同语言跳过」没回填过，
+                        // 它的文本节点也已注册（seen），不清会让 SPA 复用节点上的新文本被永远跳过。
+                        if (webpageTextSessionRunning) {
+                            runCatching {
+                                view.evaluateJavascriptSuspend(
+                                    BrowserWebpageTextScript.resetJs(),
+                                    what = "webpage_reset_spa"
+                                )
+                            }.onFailure { err ->
+                                Log.w(TAG, "webpage_reset_spa_fail reason=${err.message?.take(80)}")
+                            }
+                        }
                         delay(250)
                         if (request != pageLanguageRequest) return@launch
                         val detected = view.readPageLanguage("spa")
@@ -1730,6 +1784,11 @@ fun EmbeddedBrowserScreen(
                     // 注册表失效自动返回 applied=0，不用专门取消）。
                     webpageTextBusy = false
                     webpageTextApplied = false
+                    // 网页文字连续会话**跨页面存活**（2026-12-03 需求核心：跳转后不要再点球）：
+                    // 有意不停会话 —— pass 在新文档上重新 install 后自动续翻；只有语言切换才停。
+                    if (webpageTextSessionRunning) {
+                        statusText = "已跳转 · 正在翻译新页面…"
+                    }
                     // 页面语言随旧文档失效：递增请求号让在途检测作废，底部先回到「自动检测」。
                     pageLanguageRequest += 1
                     pageLanguageStatus = PageLanguageStatus.IDLE
@@ -1904,6 +1963,49 @@ fun EmbeddedBrowserScreen(
         return same
     }
 
+    // ── 网页文字「连续翻译会话」的恢复/停止 ─────────────────────────────
+    // 声明位置在语言切换三函数（pickBrowserSourceLanguage / pickBrowserTargetLanguage /
+    // swapBrowserLanguages）之前：切语言必须停会话，而 Kotlin 局部函数只能引用前面声明过的。
+    // pass 与会话循环声明在后面（startWebpageTextTranslation / runWebpageTextPass）。
+
+    /** 「恢复页面原文」：按页面侧注册表回写（只在仍等于译文时回写，页面自己改过的不碰）。 */
+    fun restoreWebpageText(doneMessage: String = "已恢复页面原文") {
+        sessionScope.launch {
+            val restored = decodeJsJsonResult(
+                webView.evaluateJavascriptSuspend(BrowserWebpageTextScript.restoreJs(), what = "webpage_restore")
+            )?.optInt("restored", 0) ?: 0
+            webpageTextApplied = false
+            if (restored > 0) {
+                // 原文回来了：解冻并重新采样，底部语言条恢复真实页面语言。
+                pageLanguageLocked = false
+                ensurePageLanguage(force = true, mode = "webpage_restore")
+            }
+            statusText = doneMessage
+            Log.d(TAG, "webpage_text_restore restored=$restored locked=${pageLanguageLocked}")
+        }
+    }
+
+    /**
+     * 停止网页文字连续会话（协作式：token 一变，循环下一轮自己退出，不 cancel）。
+     *
+     * [restore] = 是否顺手恢复原文：
+     * - 点球停止 → false（译文保留，对齐漫画球「已停止 · 译文保留」，再点一次球恢复原文）；
+     * - 语言切换（源/目标/交换）→ true：屏上译文是旧语言对算出来的，留着会半新半旧。
+     */
+    fun stopWebpageTextSession(message: String, restore: Boolean) {
+        val wasRunning = webpageTextSessionRunning
+        if (wasRunning) {
+            webpageTextSession.token += 1
+            webpageTextSessionRunning = false
+            Log.d(TAG, "webpage_text_session_stop restore=$restore reason=$message")
+        }
+        if (restore) {
+            restoreWebpageText(message)
+        } else if (wasRunning) {
+            statusText = message
+        }
+    }
+
     /**
      * 「译文」视图的摘层动作：只把译文层从页面上摘掉，**保留已渲染结果**
      * （renderedTokens + renderedScenes + 内存仓）。所以点「译文」能把它们贴回来
@@ -1980,6 +2082,8 @@ fun EmbeddedBrowserScreen(
         browserSourceLanguage = value
         settingsRepository.setBrowserSourceLanguage(value)
         invalidateRenderedResults("已切换源语言")
+        // 屏上网页文字译文是旧语言对算出来的：停会话并恢复原文，不悄悄重跑。
+        stopWebpageTextSession("已切换源语言，点「文」球重新翻译", restore = true)
         if (value == BrowserSourceLanguage.AUTO) {
             sessionScope.launch {
                 ensurePageLanguage(force = true, mode = "source_set")
@@ -1993,6 +2097,7 @@ fun EmbeddedBrowserScreen(
         if (language.id == appSettings.targetLanguage) return
         updateSettings { it.copy(targetLanguage = language.id) }
         invalidateRenderedResults("已切换目标语言")
+        stopWebpageTextSession("已切换目标语言，点「文」球重新翻译", restore = true)
         Log.d(TAG, "browser_target_set target=${language.id}")
     }
 
@@ -2015,6 +2120,7 @@ fun EmbeddedBrowserScreen(
         settingsRepository.setBrowserSourceLanguage(nextSource)
         updateSettings { it.copy(targetLanguage = nextTarget) }
         invalidateRenderedResults("已交换语言")
+        stopWebpageTextSession("已交换语言，点「文」球重新翻译", restore = true)
         Log.d(TAG, "browser_language_swap source=$nextSource target=$nextTarget auto=false")
     }
 
@@ -2038,8 +2144,11 @@ fun EmbeddedBrowserScreen(
         onDispose {
             // 协作式停止（2026-10-14）：置停让会话自己退出，**不 cancel**
             // （取消异常穿过 suspend 状态机会触发 ART 断言崩溃，见 [sessionScope] 的注释）。
+            // 网页文字连续会话（2026-12-03）同款处理。
             session.token += 1
             running = false
+            webpageTextSession.token += 1
+            webpageTextSessionRunning = false
             webView.stopLoading()
             runCatching { CookieManager.getInstance().flush() }
             renderedTokens.clear()
@@ -2048,20 +2157,27 @@ fun EmbeddedBrowserScreen(
             seamBySrc.clear()
             placedIds.clear()
             BrowserOverlayImageStore.clear()
-            // WebView 必须等会话真正结束才能 destroy：会话可能正卡在 `evaluateJavascript`
-            // 里，提前销毁会让它打到已销毁的 WebView（另一条崩溃路径）。会话不在时立即销毁。
-            val runningJob = session.job
+            // WebView 必须等**两个**会话真正结束才能 destroy：会话可能正卡在
+            // `evaluateJavascript` 里，提前销毁会让它打到已销毁的 WebView（另一条崩溃路径）。
+            // 会话都不在时立即销毁。
+            val runningJobs = listOfNotNull(session.job, webpageTextSession.job)
             session.job = null
+            webpageTextSession.job = null
             val destroyWebView = {
                 runCatching { webView.destroy() }
                 sessionScope.cancel()
             }
-            if (runningJob == null) {
+            if (runningJobs.isEmpty()) {
                 destroyWebView()
             } else {
-                runningJob.invokeOnCompletion { mainHandler.post { destroyWebView() } }
+                val pending = AtomicInteger(runningJobs.size)
+                runningJobs.forEach { job ->
+                    job.invokeOnCompletion {
+                        if (pending.decrementAndGet() == 0) mainHandler.post { destroyWebView() }
+                    }
+                }
             }
-            Log.d(TAG, "browser_dispose deferred_destroy=${runningJob != null}")
+            Log.d(TAG, "browser_dispose deferred_destroy=${runningJobs.isNotEmpty()}")
         }
     }
 
@@ -2370,184 +2486,202 @@ fun EmbeddedBrowserScreen(
      * 与连续会话互斥：会话在跑就先停（译文保留）；截图进行中点「译」球会被
      * [startSession] 里的守卫挡下并提示。
      */
+    // ── 网页文字「连续翻译会话」（2026-12-03，用户「不希望老是要点网页翻译的那个按钮」）──
+
     /**
-     * 网页文字翻译（2026-10-14，参考 C:\homework\translator 扩展的 webpage-* 模块）：
-     * 收集 DOM 文本节点 → 走句级翻译解析器（缓存/术语表/引擎分发与漫画链路完全同源）→
-     * 按批回填（每批一evaluate，边翻边贴，长页面不用等全页）。
+     * 连续会话的一轮：install（幂等 —— 新文档没有注册表，重建后本轮 collect 即全量）→
+     * 增量 collect → 文字旁挂转圈 → 语言 → 切批翻译 → 回填（译文落一处摘一处转圈）。
+     * 返回本轮回填的段数；没有新文本时返回 0 且**不动状态行**（轮询大多数轮次空手而归，
+     * 刷状态行只会淹掉有用信息）。
      *
      * 与漫画链路的关系：互不干扰 —— 图链路只碰 `<img>`/`<canvas>`，这里只碰文本节点，
      * 双方的注册表/覆盖层互不可见（页面侧脚本用 `closest(MT_OWN_UI)` 跳过我们的覆盖层）。
+     * 回填直接替换 `nodeValue`，句级解析器复用（句子缓存/术语表/历史/引擎分发与漫画
+     * 链路同源，同一句话在两条链路之间共享缓存）。每次 pass 独立 runId：连续会话跨
+     * 多个页面，历史按 pass（≈按页面）分组，与旧的一次性会话同一口径。
+     */
+    suspend fun runWebpageTextPass(token: Int): Int {
+        val url = webView.url.orEmpty()
+        if (url.isBlank() || url == "about:blank") return 0
+        // 1) 安装 + 增量收集（主线程：WebView 线程受限）。
+        webView.evaluateJavascriptSuspend(BrowserWebpageTextScript.installJs(), what = "webpage_install")
+        val collected = BrowserWebpageTextScript.parseCollectResult(
+            decodeJsJsonResult(
+                webView.evaluateJavascriptSuspend(
+                    BrowserWebpageTextScript.collectJs(),
+                    what = "webpage_collect"
+                )
+            )
+        )
+        if (collected.isEmpty() || webpageTextSession.token != token) return 0
+        Log.d(
+            TAG,
+            "webpage_text_pass url=${BrowserHistoryRepository.urlWithoutScheme(url)} collected=${collected.size}"
+        )
+        // 给本轮收集到的每段文字旁边挂上转圈 loading（2026-12-04 用户：翻译 loading 要明显）。
+        // 挂在语言检测之前 —— 检测那零点几秒用户也能立刻看到「这段在翻」；装饰性步骤，
+        // 失败不挡翻译。译文回填时页面侧逐个摘除，漏网的（失败/跳过/被停）由 finally 清扫。
+        runCatching {
+            webView.evaluateJavascriptSuspend(
+                BrowserWebpageTextScript.setLoadingJs(collected.map { it.id }),
+                what = "webpage_loading"
+            )
+        }
+        webpageTextBusy = true
+        var appliedTotal = 0
+        try {
+            // 2) 页面语言 == 目标语言 → 本轮跳过。回填过（locked）直接复用冻结值 —— DOM 已是
+            //    目标语言，重采样会把源语言误判成目标语言；新文档 onPageStarted 已解锁。
+            //    检测结果按 URL 缓存，同语言页面不会每轮重新采样。
+            val baseSettings = settingsRepository.getSettings()
+            var pageLanguage = ensurePageLanguage(force = false, mode = "webpage_text")
+            // 主内容采样可能太短/只有声明语言：用实际收集到的可翻译文本再判一次，
+            // 仍判不出才保留原结果（通常是 declared，只用于选源语言，不触发跳过）。
+            if (pageLanguage?.reliable != true) {
+                pageLanguage = detectPageLanguageFromText(
+                    collected.joinToString(separator = "\n") { it.text },
+                    mode = "webpage_text_fallback"
+                ) ?: pageLanguage
+            }
+            if (shouldSkipSameLanguage(pageLanguage, "webpage_text")) return 0
+            val sourceLanguage = resolveBrowserSource(pageLanguage, "webpage_text")
+            val settings = baseSettings.copy(sourceLanguage = sourceLanguage)
+            // 回填会把 DOM 改成目标语言：先冻结当前页面语言（恢复原文/跳转时解锁）。
+            pageLanguageLocked = true
+            Log.d(
+                TAG,
+                "webpage_text_language_lock lang=${pageLanguage?.languageId ?: "none"} " +
+                    "source=${pageLanguage?.source ?: "none"} effective=$sourceLanguage"
+            )
+            val webpageSessionId = "webpage-text:" + System.currentTimeMillis()
+            val webpageOrigin = TranslationOriginContext(
+                kind = TranslationPageKind.WEBPAGE_TEXT,
+                label = TranslationOrigin.hostOf(url),
+                url = url,
+                title = webView.title.orEmpty(),
+                runId = webpageSessionId,
+                // 网页文字一次 pass 分多批，批与批是页面的不同片段 → 统计累加。
+                accumulateStats = true
+            )
+            // 术语表读取放到 IO 并只读一次：不要在主线程 parse 大 JSON，也不要每个 batch
+            // 重复计算 revision（2026-11-02，P3）。
+            val glossaryEntries = withContext(Dispatchers.IO) {
+                ServiceLocator.glossaryRepository.activeGlossaryEntries()
+            }
+            val resolver = PageTranslationResolver()
+            val batches = BrowserWebpageTextScript.buildBatches(collected)
+            batches.forEachIndexed { batchIndex, batch ->
+                // 协作式停止：会话被停/页面已跳转就不再发后续批次。
+                if (!currentCoroutineContext().isActive || webpageTextSession.token != token) {
+                    return@forEachIndexed
+                }
+                statusText = "正在翻译页面文字…（${batchIndex + 1}/${batches.size}）"
+                val bubbles = batch.map { item ->
+                    Bubble(
+                        x = 0f, y = 0f, w = 0f, h = 0f,
+                        bgType = "none",
+                        originalText = item.text,
+                        translatedText = item.text
+                    )
+                }
+                val translateKey = resolver.buildTranslateKey(
+                    texts = bubbles.map { it.originalText },
+                    settings = settings,
+                    glossaryEntries = glossaryEntries
+                )
+                val outcome = withContext(Dispatchers.IO) {
+                    resolver.resolveTranslations(
+                        bubbles = bubbles,
+                        settings = settings,
+                        translateKey = translateKey,
+                        pageHash = webpageSessionId,
+                        glossaryEntries = glossaryEntries,
+                        timer = TranslationTimer(),
+                        onTranslatorDownloading = null,
+                        origin = webpageOrigin
+                    )
+                }
+                val payload = buildList {
+                    batch.forEachIndexed { index, item ->
+                        val translated = outcome.result.bubbles.getOrNull(index)?.translatedText
+                        if (!translated.isNullOrBlank() && translated != item.text) {
+                            add(item.id to translated)
+                        }
+                    }
+                }
+                if (payload.isEmpty()) return@forEachIndexed
+                val applied = decodeJsJsonResult(
+                    webView.evaluateJavascriptSuspend(
+                        BrowserWebpageTextScript.applyJs(BrowserWebpageTextScript.applyPayload(payload)),
+                        what = "webpage_apply"
+                    )
+                )?.optInt("applied", 0) ?: 0
+                appliedTotal += applied
+                Log.d(TAG, "webpage_text_batch i=$batchIndex sent=${payload.size} applied=$applied total=$appliedTotal")
+            }
+            if (appliedTotal > 0) webpageTextApplied = true
+            Log.i(TAG, "webpage_text_pass_done collected=${collected.size} applied=$appliedTotal")
+        } finally {
+            webpageTextBusy = false
+            // 收尾清扫：没等到译文的节点（同语言跳过 / 翻译失败 / 会话被停）不能一直转。
+            // fire-and-forget：装饰性清扫不需要等结果，也不该把异常抛回循环计数。
+            runCatching { webView.evaluateJavascript(BrowserWebpageTextScript.clearLoadingJs(), null) }
+        }
+        return appliedTotal
+    }
+
+    /**
+     * 启动网页文字连续翻译会话（文球 / 设置弹层的唯一翻译入口）。
+     *
+     * 循环节奏：一轮 [runWebpageTextPass] → 等 [WEBPAGE_TEXT_POLL_INTERVAL_MS] → 下一轮。
+     * 页面跳转**不停**会话（本次需求核心）：onPageStarted 只复位单页状态，下一轮
+     * install 到新文档自动续翻；SPA 站内切页由 doUpdateVisitedHistory 清注册表后续翻。
+     * 连续 [WEBPAGE_TEXT_MAX_CONSECUTIVE_FAILURES] 轮抛异常才放弃 —— 不让销毁中的
+     * WebView / 异常页面把会话变成无限空转刷日志。
      */
     fun startWebpageTextTranslation() {
-        if (webpageTextBusy) {
-            statusText = "正在翻译页面文字…"
-            return
-        }
-        if (webView.url.isNullOrBlank() || webView.url == "about:blank") {
+        if (webpageTextSessionRunning) return
+        val currentUrl = webView.url
+        if (currentUrl.isNullOrBlank() || currentUrl == "about:blank") {
             statusText = "请先打开网页"
             return
         }
-        webpageTextBusy = true
-        statusText = "正在收集页面文字…"
-        // 每次点「翻译页面文字」= 一个独立会话。旧实现所有网页文字共用
-        // pageHash="webpage-text"，翻译历史「按页」会把几百条网页句子糊成一张卡；
-        // 带时间戳后每次会话单独成组，用户能按时间找到某次翻译。
-        val webpageSessionId = "webpage-text:" + System.currentTimeMillis()
-        // 2026-11-02：来源/URL/标题/runId 显式传给解析器；这次会话的所有批次共用
-        // 同一个 runId，页面统计会累加而不是被最后一批覆盖。
-        val webpageOrigin = TranslationOriginContext(
-            kind = TranslationPageKind.WEBPAGE_TEXT,
-            label = TranslationOrigin.hostOf(webView.url),
-            url = webView.url.orEmpty(),
-            title = webView.title.orEmpty(),
-            runId = webpageSessionId,
-            // 网页文字一次会话分多批，批与批是页面的不同片段 → 统计累加。
-            accumulateStats = true
-        )
+        webpageTextSession.token += 1
+        val myToken = webpageTextSession.token
+        webpageTextSessionRunning = true
+        statusText = "连续翻译中 · 新内容与跳转自动翻译"
         Log.d(
             TAG,
-            "webpage_text_start session=$webpageSessionId " +
-                "url=${BrowserHistoryRepository.urlWithoutScheme(webView.url.orEmpty())}"
+            "webpage_text_session_start token=$myToken " +
+                "url=${BrowserHistoryRepository.urlWithoutScheme(currentUrl)}"
         )
-        sessionScope.launch {
-            var appliedTotal = 0
-            try {
-                // 1) 安装 + 收集（主线程：WebView 线程受限）。
-                webView.evaluateJavascriptSuspend(BrowserWebpageTextScript.installJs(), what = "webpage_install")
-                val collected = BrowserWebpageTextScript.parseCollectResult(
-                    decodeJsJsonResult(
-                        webView.evaluateJavascriptSuspend(
-                            BrowserWebpageTextScript.collectJs(),
-                            what = "webpage_collect"
-                        )
+        webpageTextSession.job = sessionScope.launch {
+            var sessionApplied = 0
+            var consecutiveFailures = 0
+            while (isActive && webpageTextSessionRunning && webpageTextSession.token == myToken) {
+                try {
+                    val applied = runWebpageTextPass(myToken)
+                    consecutiveFailures = 0
+                    if (applied > 0 && webpageTextSession.token == myToken) {
+                        sessionApplied += applied
+                        statusText = "已翻译 $sessionApplied 段 · 连续翻译中"
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Exception) {
+                    consecutiveFailures += 1
+                    Log.w(
+                        TAG,
+                        "webpage_text_pass_fail n=$consecutiveFailures reason=${err.message?.take(120)}"
                     )
-                )
-                if (collected.isEmpty()) {
-                    statusText = "这个页面没有可翻译的文字"
-                    Log.d(TAG, "webpage_text_empty")
-                    return@launch
-                }
-                // 2) 页面语言 == 目标语言 → 整页跳过。只认正文可靠检测；声明语言不触发跳过
-                //    （Pixiv 这类英文 UI + 日文正文的页面不能因为 <html lang> 被整页跳过）。
-                //    auto 源语言在下面解析成具体语言，缓存/历史都按具体语言记。
-                val baseSettings = settingsRepository.getSettings()
-                var pageLanguage = ensurePageLanguage(force = false, mode = "webpage_text")
-                // 主内容采样可能太短/只有声明语言：用实际收集到的可翻译文本再判一次，
-                // 仍判不出才保留原结果（通常是 declared，只用于选源语言，不触发跳过）。
-                if (pageLanguage?.reliable != true) {
-                    pageLanguage = detectPageLanguageFromText(
-                        collected.joinToString(separator = "\n") { it.text },
-                        mode = "webpage_text_fallback"
-                    ) ?: pageLanguage
-                }
-                if (shouldSkipSameLanguage(pageLanguage, "webpage_text")) return@launch
-                val sourceLanguage = resolveBrowserSource(pageLanguage, "webpage_text")
-                val settings = baseSettings.copy(sourceLanguage = sourceLanguage)
-                // 回填会把 DOM 改成目标语言：先冻结当前页面语言，后续点球/切视图不再重采样。
-                pageLanguageLocked = true
-                Log.d(
-                    TAG,
-                    "webpage_text_language_lock lang=${pageLanguage?.languageId ?: "none"} " +
-                        "source=${pageLanguage?.source ?: "none"} effective=$sourceLanguage"
-                )
-                // 3) 逐批翻译 → 回填。句级解析器复用：句子缓存 / 术语表 / 历史 / 引擎分发
-                //    与漫画链路同源，同一句话在两条链路之间还能共享缓存。
-                // 术语表读取放到 IO 并只读一次：不要在主线程 parse 大 JSON，也不要每个 batch
-                // 重复计算 revision（2026-11-02，P3）。
-                val glossaryEntries = withContext(Dispatchers.IO) {
-                    ServiceLocator.glossaryRepository.activeGlossaryEntries()
-                }
-                val resolver = PageTranslationResolver()
-                val batches = BrowserWebpageTextScript.buildBatches(collected)
-                Log.d(
-                    TAG,
-                    "webpage_text_plan collected=${collected.size} batches=${batches.size} " +
-                        "lang=${pageLanguage?.languageId ?: "none"} " +
-                        "source=${pageLanguage?.source ?: "none"} " +
-                        "effective=$sourceLanguage target=${settings.targetLanguage} " +
-                        "browser_source=$browserSourceLanguage"
-                )
-                batches.forEachIndexed { batchIndex, batch ->
-                    if (!isActive) return@forEachIndexed
-                    statusText = "正在翻译页面文字…（${batchIndex + 1}/${batches.size}）"
-                    val bubbles = batch.map { item ->
-                        Bubble(
-                            x = 0f, y = 0f, w = 0f, h = 0f,
-                            bgType = "none",
-                            originalText = item.text,
-                            translatedText = item.text
-                        )
+                    if (consecutiveFailures >= WEBPAGE_TEXT_MAX_CONSECUTIVE_FAILURES) {
+                        webpageTextSessionRunning = false
+                        statusText = "网页文字连续翻译出错：${err.message?.take(40) ?: "未知错误"}"
+                        return@launch
                     }
-                    val translateKey = resolver.buildTranslateKey(
-                        texts = bubbles.map { it.originalText },
-                        settings = settings,
-                        glossaryEntries = glossaryEntries
-                    )
-                    val outcome = withContext(Dispatchers.IO) {
-                        resolver.resolveTranslations(
-                            bubbles = bubbles,
-                            settings = settings,
-                            translateKey = translateKey,
-                            pageHash = webpageSessionId,
-                            glossaryEntries = glossaryEntries,
-                            timer = TranslationTimer(),
-                            onTranslatorDownloading = null,
-                            origin = webpageOrigin
-                        )
-                    }
-                    val payload = buildList {
-                        batch.forEachIndexed { index, item ->
-                            val translated = outcome.result.bubbles.getOrNull(index)?.translatedText
-                            if (!translated.isNullOrBlank() && translated != item.text) {
-                                add(item.id to translated)
-                            }
-                        }
-                    }
-                    if (payload.isEmpty()) return@forEachIndexed
-                    val applied = decodeJsJsonResult(
-                        webView.evaluateJavascriptSuspend(
-                            BrowserWebpageTextScript.applyJs(BrowserWebpageTextScript.applyPayload(payload)),
-                            what = "webpage_apply"
-                        )
-                    )?.optInt("applied", 0) ?: 0
-                    appliedTotal += applied
-                    Log.d(TAG, "webpage_text_batch i=$batchIndex sent=${payload.size} applied=$applied total=$appliedTotal")
                 }
-                webpageTextApplied = appliedTotal > 0
-                statusText = if (webpageTextApplied) {
-                    "已翻译 $appliedTotal 段网页文字"
-                } else {
-                    "网页文字翻译未生效（译文与原文相同或回填被页面覆盖）"
-                }
-                Log.i(TAG, "webpage_text_done collected=${collected.size} applied=$appliedTotal")
-            } catch (err: Exception) {
-                // 部分批次已回填时也要标记为“已翻译”：否则下一次点文字球会继续翻已改写的 DOM，
-                // 页面语言检测也会被目标语言污染。让用户先恢复原文。
-                webpageTextApplied = appliedTotal > 0
-                statusText = "网页文字翻译失败：${err.message?.take(60) ?: "未知错误"}"
-                Log.w(TAG, "webpage_text_fail reason=${err.message?.take(120)} applied=$appliedTotal")
-            } finally {
-                webpageTextBusy = false
-                // 一条都没回填：DOM 没被改写，解冻以便后续还能正常检测。
-                if (appliedTotal == 0) pageLanguageLocked = false
+                delay(WEBPAGE_TEXT_POLL_INTERVAL_MS)
             }
-        }
-    }
-
-    /** 「恢复页面原文」：按页面侧注册表回写（只在仍等于译文时回写，页面自己改过的不碰）。 */
-    fun restoreWebpageText() {
-        sessionScope.launch {
-            val restored = decodeJsJsonResult(
-                webView.evaluateJavascriptSuspend(BrowserWebpageTextScript.restoreJs(), what = "webpage_restore")
-            )?.optInt("restored", 0) ?: 0
-            webpageTextApplied = false
-            if (restored > 0) {
-                // 原文回来了：解冻并重新采样，底部语言条恢复真实页面语言。
-                pageLanguageLocked = false
-                ensurePageLanguage(force = true, mode = "webpage_restore")
-            }
-            statusText = "已恢复页面原文"
-            Log.d(TAG, "webpage_text_restore restored=$restored locked=${pageLanguageLocked}")
         }
     }
 
@@ -3380,8 +3514,9 @@ fun EmbeddedBrowserScreen(
                     }
                 }
                 // 翻译悬浮组（2026-11-01 用户要求「网页文字球和漫画球放一块」）：
-                // 上球 = 网页文字（点一下翻译/恢复 DOM 文本），下球 = 漫画（单击 = 翻译/停止/恢复原文，
-                // 三态由 [BrowserTranslateUiPolicy.resolve] 判定）；整组拖动、吸附，只存一份位置。
+                // 上球 = 网页文字（单击 = 开始连续翻译 / 停止 / 恢复原文，2026-12-03 连续会话三态），
+                // 下球 = 漫画（单击 = 翻译/停止/恢复原文，三态由 [BrowserTranslateUiPolicy.resolve] 判定）；
+                // 整组拖动、吸附，只存一份位置。
                 // 长按任一球或点 ⋮ 胶囊 = 合并菜单（截图翻译 + 原文/译文 + 网页文字翻译）。
                 BrowserFloatingBallGroup(
                     comicAction = controls.primaryAction,
@@ -3391,6 +3526,7 @@ fun EmbeddedBrowserScreen(
                     modeToggleEnabled = controls.modeToggleEnabled,
                     modeToggleDisabledReason = controls.modeToggleDisabledReason,
                     webpageTextBusy = webpageTextBusy,
+                    webpageTextSessionRunning = webpageTextSessionRunning,
                     webpageTextApplied = webpageTextApplied,
                     savedPosition = savedBallPosition,
                     onPrimaryTap = { onPrimaryAction() },
@@ -3401,9 +3537,15 @@ fun EmbeddedBrowserScreen(
                         }
                     },
                     onScreenshotTranslate = { startScreenshotTranslation() },
+                    // 文球三态（2026-12-03 连续会话）：运行中 → 停止（译文保留，对齐漫画球）；
+                    // 已翻译（停止后）→ 恢复原文；空闲 → 开始连续翻译。
                     onWebpageTextTap = {
-                        if (webpageTextApplied) restoreWebpageText()
-                        else startWebpageTextTranslation()
+                        when {
+                            webpageTextSessionRunning ->
+                                stopWebpageTextSession("已停止 · 译文保留，点球恢复原文", restore = false)
+                            webpageTextApplied -> restoreWebpageText()
+                            else -> startWebpageTextTranslation()
+                        }
                     },
                     onPositionChanged = { xRatio, yRatio ->
                         settingsRepository.setBrowserFloatingBallPosition(xRatio, yRatio)
@@ -3548,10 +3690,15 @@ fun EmbeddedBrowserScreen(
                 Log.d(TAG, "dom_overlay_set enabled=$enabled")
             },
             webpageTextBusy = webpageTextBusy,
+            webpageTextSessionRunning = webpageTextSessionRunning,
             webpageTextApplied = webpageTextApplied,
             onTranslatePageText = {
                 settingsSheetOpen = false
                 startWebpageTextTranslation()
+            },
+            onStopPageText = {
+                settingsSheetOpen = false
+                stopWebpageTextSession("已停止 · 译文保留，点球恢复原文", restore = false)
             },
             onRestorePageText = {
                 settingsSheetOpen = false
@@ -3746,9 +3893,13 @@ private suspend fun runTranslationSession(
     val stripRetried = HashSet<String>()
     // 「当前扫到的最后一张」等下一页出现的轮询次数（懒加载阅读器，2026-10-03）。
     val nextPageWaits = HashMap<String, Int>()
-    // 上一轮等待时读到的页面滚动位置：连续两轮不变 = 用户停住了，懒加载不会再来新图，
-    // 等待立即放弃（否则每张图白等满窗 —— 2026-10-12「识别突然变慢」）。
+    // 上一轮等待时读到的页面滚动位置：连续多轮不变 = 用户停住了，懒加载不会再来新图，
+    // 等待放弃（否则每张图白等满窗 —— 2026-10-12「识别突然变慢」）。
+    // 2026-12-06 改为**连续 2 轮静止**才放弃：用户读图时的 <1s 停顿极常见（真机 Lezhin
+    // 实测 scrolls/3 就是这样只等了 ~1.4s 就放弃 → 下一张没等到 → botH=0 → 缝上重影）。
     var lastNextWaitScrollY = -1f
+    // 滚动静止的连续轮数（配合 [lastNextWaitScrollY]）。
+    var nextWaitStillRounds = 0
     // 同内容去重（2026-10-11「那个坑」）：内容指纹 → 已渲染场景（含接缝带）。
     // 阅读器重建 `<img>`（新 blob URL）后，扫描器把同一张图当新图重翻——这里按内容指纹
     // 复用已渲染场景，不再重跑 OCR/翻译/擦除。上限防止长会话内存增长。
@@ -3956,8 +4107,25 @@ private suspend fun runTranslationSession(
         hasOwnBand: Boolean
     ): Boolean {
         if (!useDom || prevImage == null || hasOwnBand) return false
-        if (!placedIds.contains(prevImage.id)) return false
-        if (seamBySrc.containsKey(prevImage.src)) return false
+        // ⚠️ 不能只看 placedIds：懒加载阅读器会**重建 `<img>` 元素**（用户滚动后再回来），
+        // placedIds 里存的是当时那个旧元素 id，早已过期 —— 2026-12-06 真机 Lezhin 实测：
+        // scrolls/4 场景经 content_reuse 重贴时，上一张（scrolls/3）的元素已重建，
+        // `placedIds.contains(prevImage.id)` 恒 false → 迟补带在这里**静默跳过**，
+        // 「A 画半截 + B 画整句」的重影一直留在屏上（日志里连 seam_race_skip 都没有）。
+        // 只要上一张的场景还在缓存（renderedScenes）就继续：带按**当前**元素 id 下发，
+        // 两半的摘除登记跨场景重贴生效（§98 seamHalfSuppress）。
+        if (!placedIds.contains(prevImage.id) && !renderedScenes.containsKey(prevImage.src)) {
+            Log.d(
+                TAG,
+                "seam_race_skip reason=no_prev_place own=${prevImage.id} " +
+                    "src=${BrowserHistoryRepository.urlWithoutScheme(prevImage.src)}"
+            )
+            return false
+        }
+        if (seamBySrc.containsKey(prevImage.src)) {
+            Log.d(TAG, "seam_race_skip reason=own_band_pending own=${prevImage.id}")
+            return false
+        }
         val prevScene = renderedScenes[prevImage.src] ?: run {
             Log.d(TAG, "seam_race_skip reason=no_prev_scene own=${prevImage.id}")
             return false
@@ -4488,14 +4656,18 @@ private suspend fun runTranslationSession(
                     if (waited < NEXT_PAGE_WAIT_ROUNDS) {
                         // 滚动静止检测（2026-10-12「识别突然变慢」回归修复）：懒加载是
                         // 滚动驱动的 —— 用户停住时下一张永远不会出现，傻等满窗只会让
-                        // 每张图都白挂几秒。连续两轮 scrollY 不变 = 用户停住了，立即放弃
-                        // 等待照常处理；正在连续翻页时每 700ms 重扫一次，下一张一出现
-                        // 立即处理（等待成本从最高 7.2s 降到通常 0.7~1.4s）。
+                        // 每张图都白挂几秒。**连续 [NEXT_PAGE_STILL_GIVE_UP_ROUNDS] 轮**
+                        // scrollY 不变 = 用户真的停住了，放弃等待照常处理；正在连续翻页时
+                        // 每 700ms 重扫一次，下一张一出现立即处理。
+                        // ⚠️ 2026-12-06 从「1 轮静止就放弃」收紧：用户读图时的短停顿（<1s）
+                        // 极常见 —— 真机 Lezhin 实测 scrolls/3 就是这样放弃的（只等 ~1.4s，
+                        // 下一张 5s 后才出现 → botH=0 → 缝上重影）。
                         val scrollYNow = webView.evaluateJavascriptSuspend("window.scrollY||0", what = "wait_scroll")
                             ?.trim()?.toFloatOrNull() ?: -1f
                         val pageStill = scrollYNow >= 0f && scrollYNow == lastNextWaitScrollY
                         lastNextWaitScrollY = scrollYNow
-                        if (pageStill && waited >= 1) {
+                        nextWaitStillRounds = if (pageStill) nextWaitStillRounds + 1 else 0
+                        if (pageStill && nextWaitStillRounds >= NEXT_PAGE_STILL_GIVE_UP_ROUNDS) {
                             nextPageWaits[image.src] = NEXT_PAGE_WAIT_ROUNDS
                         } else {
                             nextPageWaits[image.src] = waited + 1
@@ -4661,7 +4833,22 @@ private suspend fun runTranslationSession(
                     }
                     currentContentKey = contentKey.takeIf { it.isNotEmpty() }
                     // 下一张图：预取解码，裁顶部条作 bottomStrip（跨下边界气泡的下半文）。
-                    val next = nextImage?.let { fetchImageBitmap(it) }
+                    // ⚠️ 2026-12-06：取图失败不再立刻放弃 —— blob/canvas 站点（Pixiv 阅读器）
+                    // 的元素没渲染完时取像素是**瞬时失败**，URL 站点也可能撞上网络抖动；
+                    // 直接带着 botH=0 开翻等于放弃整条跨缝链路（迟补带兜底的质量不如正常移交）。
+                    // 等几轮再试，一直失败才照常处理。
+                    var next = nextImage?.let { fetchImageBitmap(it) }
+                    var nextBitmapWaits = 0
+                    while (next == null && nextImage != null && nextBitmapWaits < NEXT_BITMAP_WAIT_ROUNDS) {
+                        nextBitmapWaits += 1
+                        Log.d(
+                            TAG,
+                            "next_bitmap_wait url=${BrowserHistoryRepository.urlWithoutScheme(nextImage.src)} " +
+                                "round=$nextBitmapWaits"
+                        )
+                        delay(NEXT_PAGE_WAIT_STEP_MS)
+                        next = fetchImageBitmap(nextImage)
+                    }
                     pendingBitmap = next
                     pendingSrc = nextImage?.src
                     // 当前图的底部条副本留给下一轮当 topStrip（current 会被翻译管线回收）。
@@ -5185,8 +5372,10 @@ private fun BrowserSettingsSheet(
     domOverlay: Boolean,
     onDomOverlayChange: (Boolean) -> Unit,
     webpageTextBusy: Boolean,
+    webpageTextSessionRunning: Boolean,
     webpageTextApplied: Boolean,
     onTranslatePageText: () -> Unit,
+    onStopPageText: () -> Unit,
     onRestorePageText: () -> Unit,
     translateProfile: String,
     /**
@@ -5278,15 +5467,21 @@ private fun BrowserSettingsSheet(
                 }
 
                 // 网页文字翻译（2026-10-14 定稿为 Tonal 按钮）：只翻 DOM 文本节点，与漫画图链路互不干扰。
-                // 放在设置分隔线之上（画布 32:55）——它是一个动作，不是设置项，不该和开关挤在一起。
+                // 2026-12-03 起是**连续会话**入口：点一次 = 开会话（跳转/新内容自动续翻），运行中再点 = 停止。
+                // 运行中即使某轮 pass 正在翻也可点（停止是协作式的），所以 running 优先于 busy 判定。
                 MtTonalButton(
                     text = when {
-                        webpageTextBusy -> "翻译中…"
+                        webpageTextSessionRunning ->
+                            if (webpageTextBusy) "连续翻译中 · 点击停止" else "停止连续翻译"
                         webpageTextApplied -> "恢复页面原文"
                         else -> "网页文字翻译"
                     },
-                    onClick = if (webpageTextApplied) onRestorePageText else onTranslatePageText,
-                    enabled = !webpageTextBusy,
+                    onClick = when {
+                        webpageTextSessionRunning -> onStopPageText
+                        webpageTextApplied -> onRestorePageText
+                        else -> onTranslatePageText
+                    },
+                    enabled = webpageTextSessionRunning || !webpageTextBusy,
                     modifier = Modifier.fillMaxWidth(),
                     height = 44.dp,
                     fontSize = 15

@@ -95,6 +95,7 @@ internal fun BrowserFloatingBallGroup(
     modeToggleEnabled: Boolean,
     modeToggleDisabledReason: String?,
     webpageTextBusy: Boolean,
+    webpageTextSessionRunning: Boolean,
     webpageTextApplied: Boolean,
     savedPosition: BrowserFloatingBallPosition?,
     onPrimaryTap: () -> Unit,
@@ -118,6 +119,7 @@ internal fun BrowserFloatingBallGroup(
     val latestExpanded by rememberUpdatedState(expanded)
     val latestPrimaryTap by rememberUpdatedState(onPrimaryTap)
     val latestWebpageTextBusy by rememberUpdatedState(webpageTextBusy)
+    val latestWebpageTextSessionRunning by rememberUpdatedState(webpageTextSessionRunning)
     val latestWebpageTextApplied by rememberUpdatedState(webpageTextApplied)
     val latestWebpageTextTap by rememberUpdatedState(onWebpageTextTap)
     val latestOnPositionChanged by rememberUpdatedState(onPositionChanged)
@@ -378,7 +380,7 @@ internal fun BrowserFloatingBallGroup(
             )
         }
 
-        // 上球：网页文字（浏览器窗口图标）。
+        // 上球：网页文字（浏览器窗口图标）。连续翻译中 = 红圈 + 停止角标（点球停止，对齐漫画球）。
         BrowserActionBall(
             modifier = Modifier.offset {
                 IntOffset(ballX.roundToInt(), groupY.roundToInt())
@@ -388,12 +390,14 @@ internal fun BrowserFloatingBallGroup(
             background = MtColors.BrandInk,
             presentation = BrowserFloatingBallPresentation.webpage(
                 busy = webpageTextBusy,
+                running = webpageTextSessionRunning,
                 applied = webpageTextApplied
             ),
             contentDescription = when {
                 webpageTextBusy -> "网页文字翻译悬浮球：正在翻译页面文字"
+                webpageTextSessionRunning -> "网页文字翻译悬浮球：连续翻译中，点按停止"
                 webpageTextApplied -> "网页文字翻译悬浮球：已翻译，点按恢复原文"
-                else -> "网页文字翻译悬浮球：点按翻译页面文字"
+                else -> "网页文字翻译悬浮球：点按开始连续翻译"
             },
             onTap = {
                 if (latestExpanded) {
@@ -402,9 +406,14 @@ internal fun BrowserFloatingBallGroup(
                     Log.d(
                         TAG,
                         "text_ball_tap busy=$latestWebpageTextBusy " +
+                            "running=$latestWebpageTextSessionRunning " +
                             "applied=$latestWebpageTextApplied"
                     )
-                    if (!latestWebpageTextBusy) latestWebpageTextTap()
+                    // 连续会话运行中即使正忙（某轮 pass 在翻）也放行 —— 用户要停就停，
+                    // 停止是协作式的，当轮批次收尾后循环自己退出。
+                    if (!latestWebpageTextBusy || latestWebpageTextSessionRunning) {
+                        latestWebpageTextTap()
+                    }
                 }
             },
             onLongPress = {

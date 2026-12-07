@@ -274,6 +274,7 @@ Select-String -Path app\src\main\java\com\manga\translator\app\*.kt -Pattern 'cr
 | `SentencesScreen.kt` | 句子级翻译历史（底栏「翻译历史」）：按句/按页、来源筛选、折叠页卡片、勾选作废/提取术语 | `SentencesScreen` | 2026-10-31 增加「全部 / 网页文字 / 漫画图片」筛选与按页折叠；>40 句的页默认收起；句子行是独立 LazyColumn item（大页展开不卡）；2026-11-02 按 origins 展开多页来源并加页面/句子详情弹层 |
 | `HistoryPageGrouping.kt` | 历史「按页」聚合：每句按 origins 展开到多张页卡片，来源筛选按任一来源匹配 | `buildSentencePageGroups` / `matchesSourceKind` | 纯逻辑 + `HistoryPageGroupingTest`；同一句可在多页出现，页内按句子去重 |
 | `TranslationHistoryDetails.kt` | 历史详情弹层与纯格式化（页面详情 / 译文详情 / 引擎短名 / 时间 / 术语状态） | `TranslationPageDetailDialog` / `sentenceOriginLines` | 旧记录没有页面详情时明确提示；本地/百度引擎不显示云端厂商与模型 |
+| `FindReplaceDialog.kt` | 翻译历史页「查找替换」弹层：输入查找/替换词 → 实时命中预览（高亮换上的词）→ 确认后交给宿主落库 | `FindReplaceDialog` / `buildReplacementSegments` | 2026-12-06；只匹配译文、不区分大小写、字面替换；预览归一化与 `SentenceTranslationRepository.replaceInTranslations` 同口径 |
 | `HistorySnapshotFactory.kt` | 翻译历史缩略图生成、解码、标记版绘制、保存相册 | `create` / `decode` / `annotate` | 缩略图 360px 宽、最长 1400px、JPEG 72；标记版实时画框不落盘 |
 | `PageSnapshotDialogs.kt` | 页面快照查看（原图/标记版）与图片管理（单删/清空） | `PageSnapshotViewerDialog` / `PageSnapshotManagerDialog` | 只动图片，不动句子历史与译文 |
 | `BrowserHistoryDialogs.kt` | 浏览历史详情（完整标题/URL/首次与最近访问/次数） | `BrowserHistoryDetailDialog` | 长按历史行打开；打开/复制/删除；详情时间 `formatHistoryDetailTime` |

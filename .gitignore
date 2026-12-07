@@ -91,6 +91,7 @@ local.properties
 
 # ===== 本机 AI 工具（ZCode）自动生成的忽略配置，与 git 无关 =====
 /.zcodeignore
+/.zcode/
 
 # ===== AI 工具产物 / 与工程无关的模板转储（2026-10-15 清理公开仓库时补）=====
 /.codex/

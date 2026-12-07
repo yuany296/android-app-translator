@@ -165,7 +165,8 @@ fun SentencesScreen(
     onEdit: (SentenceTranslation, String) -> Unit,
     onInvalidate: (List<SentenceTranslation>) -> Unit,
     onClear: () -> Unit,
-    onExtractTerms: (List<SentenceTranslation>) -> Unit
+    onExtractTerms: (List<SentenceTranslation>) -> Unit,
+    onReplace: (query: String, replacement: String) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     var groupByPage by remember { mutableStateOf(false) }
@@ -175,6 +176,8 @@ fun SentencesScreen(
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var confirmClear by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<SentenceTranslation?>(null) }
+    // 查找并替换译文（2026-12-06）：预览在弹层里做，确认后交给宿主落库。
+    var findReplaceOpen by remember { mutableStateOf(false) }
     // 按页卡片折叠状态：默认只把超过 40 句的大页收起（网页会话/长章节），
     // 普通漫画页保持展开；用户点过的页用下面两个集合覆盖默认值。
     var collapsedGroups by remember { mutableStateOf<Set<String>>(emptySet()) }
@@ -330,6 +333,15 @@ fun SentencesScreen(
                     color = MtColors.TextTertiary
                 )
             }
+            Text(
+                text = "查找替换",
+                fontSize = 13.sp,
+                color = if (entries.isEmpty()) MtColors.TextTertiary else MtColors.BrandInk,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(enabled = entries.isNotEmpty()) { findReplaceOpen = true }
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+            )
             Text(
                 text = "清空",
                 fontSize = 13.sp,
@@ -629,6 +641,17 @@ fun SentencesScreen(
                 editing = null
                 onEdit(target, newText)
             }
+        )
+    }
+
+    if (findReplaceOpen) {
+        FindReplaceDialog(
+            entries = entries,
+            onConfirm = { q, r ->
+                findReplaceOpen = false
+                onReplace(q, r)
+            },
+            onDismiss = { findReplaceOpen = false }
         )
     }
 }

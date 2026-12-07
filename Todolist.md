@@ -1,5 +1,126 @@
 # Todolist
 
+## 101. 用户 2026-12-06：截页重影再现（「……倒不如说，干脆」+ 整句叠加）—— 迟补带被过期卫兵拦死 + 等待窗收紧（2026-12-06）
+
+### 一、现场与定位（真机 Lezhin《언더라인》8화，scrolls/3|4 缝）
+
+- 用户截图：一个泡里四行两块叠字 ——「……倒不如/说，干脆」（半截块）+
+  「倒不如说是个机会，/说不定早就放弃了。」（整句块），样式还不一样。
+- CDP 取证（`.scratch/probe-scenes2.js`）：两条 `__mt_scene_root` 各有一个泡 ——
+  scrolls/3 场景底部（local y=1428/1462）半截块 + scrolls/4 场景顶部（y=0）整句块。
+- 日志链（2026-12-06 13:55 那轮）：
+  1. `band_pair cur=scrolls/3 next=none no_next` → 等待 ~1.4s 放弃（**滚动静止 1 判即弃**，
+     用户读图的短停顿就中招）→ `band_prep band=256 botH=0` → 底部跨缝泡按 owned 渲染半截，
+     不移交、无接缝带；
+  2. scrolls/4 反而拿到 `topH=256`（scrolls/3 的底带缓存），OCR 看到整句 →
+     `slice_classify orphan_adopted=1` → 裁到本图可见区整句渲染；
+  3. 两边各画一份 → 重影。之后 `no_target`（元素被阅读器卸载）/ content_reuse 重贴，
+     坏场景一直留着。
+- **为什么 §41 的迟补带（`tryLateSeamBand`）没兜住**：13:59:36 content_reuse 重贴
+  scrolls/4 时它**根本没尝试**（日志里连 `seam_race_skip` 都没有）——
+  `placedIds.contains(prevImage.id)` 在阅读器重建 `<img>` 元素后**恒 false**
+  （placedIds 存的是旧元素 id），函数在这里静默 return。 §98 的
+  `seam_next_ids_resolve` / `seam_dispatch` 本身是好的。
+
+### 二、实现（app/EmbeddedBrowserScreen.kt）
+
+1. **`tryLateSeamBand` 卫兵修正（根修）**：`placedIds.contains(prevImage.id)` 改成
+   `placedIds.contains(...) || renderedScenes.containsKey(prevImage.src)` —— 元素重建后
+   只要上一张场景还在缓存就继续；带按**当前**元素 id 下发，两半摘除登记跨场景重贴生效
+   （§98 `seamHalfSuppress`）。所有静默 return 补 `seam_race_skip reason=…` 日志。
+2. **等下一页出现更耐心（少进坏状态）**：
+   - 滚动静止 **2 连判**才放弃等待（原来 1 判就弃，`NEXT_PAGE_STILL_GIVE_UP_ROUNDS = 2`）；
+   - 等待窗 `NEXT_PAGE_WAIT_ROUNDS` 6 → **9**（总窗 ~6.3s；真机实测下一张 5s 左右才进
+     扫描列表，6 轮 4.2s 差一点）；章节末尾由 2 连静止提前放弃，不会白等满窗。
+3. **下一张位图取失败重试**：`next_bitmap_wait` 等最多 3 轮（~2.1s）再放弃 ——
+   blob/canvas 站点（Pixiv）元素没渲染完时取像素是瞬时失败，URL 站点也可能撞网络抖动，
+   直接带 `botH=0` 开翻等于放弃整条跨缝链路。
+
+### 三、验证
+
+- 全模块单测绿（改动只在会话编排层，SeamRaceBand 纯逻辑未动）。
+- 真机复现闭环（`install -r` 后驱动浏览器重新连续翻译同一话，反向滚动顺序
+  scrolls/6→5→4→3）：scrolls/4 先翻（orphan 整句），scrolls/3 后翻时**拿到 botH=256**
+  （next 已在）→ `slice_classify cross=1` → `cross_out_probe flags=[1,…] probe=i0:ok` →
+  **`seam_next_ids_resolve own=mt8 next=mt7 payload=[c0] resolved=[b0]`** →
+  **`seam_dispatch own=mt8 next=mt7 ok=true texts=[차라리⏎기회였으면 포기라도 했→要是当成机会的话，大概早就放弃了]`**
+  —— 正常移交 + 接缝带路径整条打通，scrolls/4 侧的半截按真实 id 摘掉。
+- 视觉：缝上只剩**一块盖板一份译文**「要是当成机会的话，大概早就放弃了吧。」，
+  无叠字、无露原文（截图留档 Emulator PIxel_8）。
+- `next_bitmap_wait round=1..3` 日志按设计出现（scrolls/7 取图失败重试后照常处理）。
+
+### 四、留给人工
+
+- 见 `HumanTODO.md` 2026-12-06 第二条清单：正向顺序（scrolls/3 先于 scrolls/4）重放、
+  章节末尾的等待窗体感、Pixiv 链路的 `next_bitmap_wait` 频率。
+
+## 100. 用户 2026-12-06：「不想留着错误的术语在历史记录里」—— 查找并替换译文（2026-12-06）
+
+### 一、需求
+
+- 用户：「加个查找译文并替换的功能。因为我有时候不想留着错误的术语在历史记录里。
+  虽然好像后面如果再翻译同一页是会重新翻译的。但是我就是想要这个功能。」
+- 落点选**句子表**（`SentenceTranslationRepository`，5000 条）：2026-10-31 起界面上的
+  「翻译历史」tab 直接读它，**看到的和实际生效（复用）的是同一份数据**；
+  旧页面快照库（`TranslationHistoryRepository`，500 条）只剩回填来源/现场合并两个内部
+  用途，它的展示界面 `HistoryScreen` 已不在任何 tab 挂载，本轮不动。
+
+### 二、实现
+
+- **core-store**（`SentenceTranslationRepository`）：
+  - 实例方法 `replaceInTranslations(query, replacement): SentenceReplaceResult`：
+    全库一次扫描、只匹配**译文**、不区分大小写、**字面替换**（不是正则，`替换为`
+    里带 `.` `*` 也不会被解释）；只换值不动键（原文是缓存键），命中统计/来源列表
+    保留，`glossaryFingerprint` 落 `manual`（与单句手工改译同待遇：术语表不再覆盖）；
+    有改动才落盘一次。
+  - 纯函数 `replacedTranslation(entry, query, replacement): SentenceReplaceOutcome`
+    （sealed：`Updated` / `NotMatched` / `BlankResult`）：三种边界都按「宁可不动数据」处理 ——
+    查找词空白=未命中；替换后归一化（trim+压空白）为空=**跳过不改**（存空句等于没翻）；
+    替换前后一模一样（含只差大小写）=未命中（不空转落盘、不白动指纹）。
+- **app**：
+  - 新文件 `FindReplaceDialog.kt`：查找/替换两个输入框 + 实时命中预览（最多列 20 句，
+    其余只报数「还有 N 句没列出来，替换时会一起处理」）；预览行 = 原文一行 + 新译文
+    （换上的词用品牌色高亮，与搜索命中同配色）；预览归一化 `normalizeForPreview`
+    与落库同口径（预览什么就是什么）。入口在翻译历史页标题行「查找替换」（清空左边）。
+  - `SentencesScreen` 加 `onReplace(query, replacement)` 回调；`MainActivity` 里
+    IO 线程调 `replaceInTranslations` → `refreshSentences()` → toast
+    （「已替换 N 句 · 以后遇到都用新译文[ · M 句替换后为空已跳过]」）+
+    日志 `sentence_replace done query_len=.. changed=.. skipped=..`。
+
+### 三、验证
+
+- 单测 16 条全绿：core-store `SentenceReplaceInTranslationsTest` 10 条（只匹配译文/
+  大小写/多处替换/正则元字符字面/空白查找/manual 指纹+统计保留/整句替换成空白跳过/
+  no-op 不算改动/替换后空白归一化）+ app `FindReplaceDialogTest` 6 条（高亮段拼接
+  完整还原/空替换词/替换词不在文本/20 处封顶后文本完整/首尾高亮/预览归一化同口径）。
+- 真机闭环（Pixel_8 emulator-5554，`install -r` 保数据，库内 1131 句）：
+  - 入口：翻译历史页标题行出现「查找替换」；弹层文案/两输入框/「替换 0 句」置灰 ✓。
+  - 端到端（拿库里只出现 1 次的「Spinoff」做**可回退**试验）：查找 Spinoff →
+    预览「会改到 1 句」+ 新译文高亮 SpinoffX → 点替换 → toast「已替换 1 句 ·
+    以后遇到都用新译文」→ `run-as` 拉文件确认译文已变 + 指纹已落 `manual` ✓。
+  - **数据零残留**：测试后 force-stop → 推回测试前拉好的原始 JSON（md5 前后一致
+    `3f4252d3…`）→ 重启 App ✓。`adb input text` 进不了 CJK（只认 ASCII），
+    中文查找路径已由单测覆盖。
+- 复用语义（无需人工验）：替换出的 `manual` 指纹让这句永远跳过术语指纹校验，
+  下次遇到直接用新译文 —— 与单句「改译文」同一套机制。
+
+### 三·五、追加：预览误读修正（2026-12-06 用户反馈「第一个译文和原文都没有 en」）
+
+- 现场：用户拿「en」（替换为空）试，两条命中看着都像误命中 —— 预览只显示了**替换后**
+  的新译文（`Ge Pixiv` / `ab tertainmt`），命中词已经被删掉，看不出这句为什么命中。
+- 数据核实（`run-as` 拉文件）：两条都是**译文合法命中**——`Gene Pixiv`（Gen**en**…
+  即 "Gene" 的 "en"）和 `（ab Entertainment、大队员）`（两处 en）；原文没参与匹配，
+  「只匹配译文」的口径没问题。
+- 修正：预览行改三行 = 原文（小字）+ **原译文（命中词 ignoreCase 高亮）** + 「→」新译文
+  （替换词高亮）。新增纯函数 `buildQuerySegments` / `buildQueryAnnotated`
+  （20 处封顶，与 `highlight()` 同思路），`FindReplaceDialogTest` 加 4 条（高亮完整还原/
+  未命中/空查找词/封顶）。真机复验同款「en→空」场景：命中处高亮、删词结果一目了然 ✓
+  （弹窗取消，未写数据）。
+
+### 四、留给人工
+
+- 见 `HumanTODO.md` 2026-12-06 清单（中文查找替换的真机抽查、按「按页」视图确认同步）。
+
 ## 98. 用户 2026-11-21 晚：跨页气泡残影根修三——倒序处理时接缝带摘不到下一侧半块
 
 ### 一、现场与定位（真机 RIDI《던전을 그리는 화가》17화）
